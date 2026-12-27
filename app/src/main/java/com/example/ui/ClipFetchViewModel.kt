@@ -118,6 +118,12 @@ class ClipFetchViewModel(
     private val _serverHealth = MutableStateFlow(ServerHealth())
     val serverHealth: StateFlow<ServerHealth> = _serverHealth.asStateFlow()
 
+    private val _checkingProviderIds = MutableStateFlow<Set<Long>>(emptySet())
+    val checkingProviderIds: StateFlow<Set<Long>> = _checkingProviderIds.asStateFlow()
+
+    private val _isCheckingAllProviders = MutableStateFlow(false)
+    val isCheckingAllProviders: StateFlow<Boolean> = _isCheckingAllProviders.asStateFlow()
+
     private val _events = MutableSharedFlow<UiEvent>()
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
@@ -392,11 +398,11 @@ class ClipFetchViewModel(
             return
         }
         val prefs = preferences.value
-        val hasLocal = customProviders.value.any { it.enabled }
+        val hasLocal = customProviders.value.any { it.enabled && repository.isProviderConfigured(it) }
         val hasDirect = urls.any { UrlParserAndCommandBuilder.parseLink(it)?.linkType?.isDirectMedia == true }
         if (!hasLocal && !hasDirect && prefs.companionServerUrl.isBlank()) {
             viewModelScope.launch {
-                _events.emit(UiEvent.ShowMessage("Connect your localhost KeyCut server in the Server tab first."))
+                _events.emit(UiEvent.ShowMessage("Add an API key in Server → Auto-Rotation Pool or connect KeyCut first."))
             }
             return
         }
@@ -520,6 +526,31 @@ class ClipFetchViewModel(
         }
     }
 
+    fun cancelAllDownloads() {
+        viewModelScope.launch {
+            val count = repository.cancelAllActive()
+            _events.emit(
+                UiEvent.ShowMessage(
+                    if (count > 0) "Cancelled $count active download${if (count == 1) "" else "s"}"
+                    else "No active downloads to cancel"
+                )
+            )
+        }
+    }
+
+    fun retryAllFailed() {
+        val prefs = preferences.value
+        viewModelScope.launch {
+            val count = repository.retryAllFailed(prefs.companionServerUrl, prefs.apiToken)
+            _events.emit(
+                UiEvent.ShowMessage(
+                    if (count > 0) "Retrying $count failed download${if (count == 1) "" else "s"}"
+                    else "No failed downloads to retry"
+                )
+            )
+        }
+    }
+
     fun retryItem(item: DownloadItemEntity) {
         val prefs = preferences.value
         val linkType = LinkType.entries.firstOrNull { it.name == item.linkType } ?: LinkType.UNKNOWN
@@ -623,6 +654,94 @@ class ClipFetchViewModel(
         viewModelScope.launch {
             repository.upsertLocalProvider(provider)
             _events.emit(UiEvent.ShowMessage("Saved provider '${provider.name}'"))
+        }
+    }
+
+    fun updateLocalProvider(provider: CustomProviderEntity) {
+        viewModelScope.launch {
+            repository.updateLocalProvider(provider)
+            _events.emit(UiEvent.ShowMessage("Updated '${provider.name}'"))
+        }
+    }
+
+    fun saveProviderApiKey(id: Long, name: String, apiKey: String) {
+        viewModelScope.launch {
+            repository.updateProviderApiKey(id, apiKey)
+            _events.emit(
+                UiEvent.ShowMessage(
+                    if (apiKey.isBlank()) "Cleared API key for $name"
+                    else "Saved API key for $name"
+                )
+            )
+        }
+    }
+
+    fun resetProviderUsage(id: Long, name: String) {
+        viewModelScope.launch {
+            repository.resetProviderUsage(id)
+            _events.emit(UiEvent.ShowMessage("Reset usage stats for $name"))
+        }
+    }
+
+    fun restoreDefaultProviders() {
+        viewModelScope.launch {
+            val restored = repository.restoreDefaultProviders()
+            _events.emit(
+                UiEvent.ShowMessage(
+                    if (restored > 0) "Restored $restored default API${if (restored == 1) "" else "s"}"
+                    else "All default APIs are already present"
+                )
+            )
+        }
+    }
+
+    fun checkProvider(provider: CustomProviderEntity) {
+        if (_checkingProviderIds.value.contains(provider.id)) return
+        viewModelScope.launch {
+            _checkingProviderIds.update { it + provider.id }
+            try {
+                val res = repository.checkProvider(provider)
+                _events.emit(UiEvent.ShowMessage(res.message))
+            } finally {
+                _checkingProviderIds.update { it - provider.id }
+            }
+        }
+    }
+
+    fun checkAllProviders() {
+        if (_isCheckingAllProviders.value) return
+        viewModelScope.launch {
+            val list = repository.getLocalProvidersSnapshot()
+            if (list.isEmpty()) {
+                _events.emit(UiEvent.ShowMessage("No APIs configured to check."))
+                return@launch
+            }
+            _isCheckingAllProviders.value = true
+            var healthy = 0
+            var needsKey = 0
+            var errors = 0
+            try {
+                list.forEach { provider ->
+                    _checkingProviderIds.update { it + provider.id }
+                    try {
+                        val res = repository.checkProvider(provider)
+                        when {
+                            res.ok -> healthy++
+                            res.statusLabel == "Key needed" -> needsKey++
+                            else -> errors++
+                        }
+                    } finally {
+                        _checkingProviderIds.update { it - provider.id }
+                    }
+                }
+                _events.emit(
+                    UiEvent.ShowMessage(
+                        "API check: $healthy ready · $needsKey need key · $errors error${if (errors == 1) "" else "s"}"
+                    )
+                )
+            } finally {
+                _isCheckingAllProviders.value = false
+            }
         }
     }
 

@@ -28,6 +28,18 @@ data class CustomProviderEntity(
     val extractTitle: String = "",
     val extractThumbnail: String = "",
     val extractExt: String = "",
+    // Free-tier metadata & usage tracking
+    val freeTierLabel: String = "",
+    val monthlyQuotaCredits: Int = 0,
+    val creditsUsed: Int = 0,
+    val totalRequests: Int = 0,
+    val healthCheckUrl: String = "",
+    val docsUrl: String = "",
+    val isBuiltInDefault: Boolean = false,
+    // API checker telemetry
+    val lastCheckStatus: String? = null,
+    val lastCheckLatencyMs: Long? = null,
+    val lastCheckedAt: Long = 0L,
     // Auto-rotation health telemetry
     val totalSuccesses: Int = 0,
     val totalFailures: Int = 0,

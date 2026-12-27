@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Api
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ContentPaste
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Subtitles
@@ -57,6 +59,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -138,6 +141,10 @@ fun FetchScreen(
     onSaveBulkCli: () -> Unit,
     autoDownloadAfterSelect: Boolean,
     onAutoDownloadChanged: (Boolean) -> Unit,
+    onCancelItem: (Long) -> Unit,
+    onCancelAll: () -> Unit,
+    onRetryItem: (DownloadItemEntity) -> Unit,
+    onRetryAllFailed: () -> Unit,
     onOpenServerTab: () -> Unit,
     onOpenLibraryTab: () -> Unit,
     modifier: Modifier = Modifier
@@ -150,6 +157,15 @@ fun FetchScreen(
         val localNames = localProviders.filter { it.enabled }.map { it.name }
         val remoteNames = serverHealth.remoteProviders.filter { it.enabled }.map { it.name }
         (localNames + remoteNames).distinct()
+    }
+    val configuredLocalCount = remember(localProviders) {
+        localProviders.count { it.enabled && (it.authType == "none" || it.apiKey.isNotBlank()) }
+    }
+    val activeItems = remember(recentItems) {
+        recentItems.filter { it.statusEnum().isActive }
+    }
+    val failedCount = remember(recentItems) {
+        recentItems.count { it.status == "FAILED" || it.status == "CANCELLED" }
     }
 
     Box(
@@ -167,7 +183,8 @@ fun FetchScreen(
                 HeroStudioCard(
                     localApiStatus = localApiStatus,
                     serverHealth = serverHealth,
-                    localProviderCount = localProviders.count { it.enabled },
+                    configuredProviderCount = configuredLocalCount,
+                    totalProviderCount = localProviders.size,
                     onServerChipClick = onOpenServerTab
                 )
             }
@@ -260,13 +277,13 @@ fun FetchScreen(
                 ) {
                     val media = (fetchState.inspectState as? InspectUiState.Success)?.media
                     if (media != null) {
-                        val hasEnabledLocalProvider = localProviders.any { it.enabled }
+                        val hasConfiguredLocalProvider = configuredLocalCount > 0
                         InspectedMediaCard(
                             media = media,
                             options = fetchState.options,
                             serverHealth = serverHealth,
                             availableProviders = availableProviders,
-                            hasLocalProvider = hasEnabledLocalProvider,
+                            hasLocalProvider = hasConfiguredLocalProvider,
                             isSubmitting = fetchState.isSubmittingAction,
                             onFormatChanged = onFormatChanged,
                             onQualityChanged = onQualityChanged,
@@ -292,6 +309,17 @@ fun FetchScreen(
                 }
             }
 
+            if (activeItems.isNotEmpty()) {
+                item {
+                    ActiveDownloadsControlCard(
+                        activeItems = activeItems,
+                        onCancelItem = onCancelItem,
+                        onCancelAll = onCancelAll,
+                        onOpenLibraryTab = onOpenLibraryTab
+                    )
+                }
+            }
+
             if (recentItems.isNotEmpty()) {
                 item {
                     Row(
@@ -305,23 +333,38 @@ fun FetchScreen(
                             text = "Recent Activity",
                             style = MaterialTheme.typography.titleLarge
                         )
-                        TextButton(
-                            onClick = onOpenLibraryTab,
-                            modifier = Modifier.testTag("see_all_library_button")
-                        ) {
-                            Text("See all")
-                            Spacer(Modifier.width(4.dp))
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (failedCount > 0) {
+                                TextButton(
+                                    onClick = onRetryAllFailed,
+                                    modifier = Modifier.testTag("retry_all_failed_button")
+                                ) {
+                                    Text("Retry ($failedCount)")
+                                }
+                            }
+                            TextButton(
+                                onClick = onOpenLibraryTab,
+                                modifier = Modifier.testTag("see_all_library_button")
+                            ) {
+                                Text("See all")
+                                Spacer(Modifier.width(4.dp))
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                         }
                     }
                 }
 
-                items(recentItems.take(3), key = { it.id }) { item ->
-                    RecentItemRow(item = item, onClick = onOpenLibraryTab)
+                items(recentItems.take(4), key = { it.id }) { item ->
+                    RecentItemRow(
+                        item = item,
+                        onClick = onOpenLibraryTab,
+                        onCancel = { onCancelItem(item.id) },
+                        onRetry = { onRetryItem(item) }
+                    )
                 }
             } else {
                 item {
@@ -338,7 +381,8 @@ fun FetchScreen(
 private fun HeroStudioCard(
     localApiStatus: LocalApiServerStatus,
     serverHealth: ServerHealth,
-    localProviderCount: Int,
+    configuredProviderCount: Int,
+    totalProviderCount: Int,
     onServerChipClick: () -> Unit
 ) {
     Card(
@@ -407,7 +451,7 @@ private fun HeroStudioCard(
                             } else {
                                 append("Local API off")
                             }
-                            append(" · $localProviderCount provider${if (localProviderCount == 1) "" else "s"}")
+                            append(" · $configuredProviderCount/$totalProviderCount APIs ready")
                             serverHealth.providerCount?.let { append(" · $it remote") }
                         },
                         style = MaterialTheme.typography.labelSmall,
@@ -1208,7 +1252,159 @@ private fun OptionToggleRow(
 }
 
 @Composable
-private fun RecentItemRow(item: DownloadItemEntity, onClick: () -> Unit) {
+private fun ActiveDownloadsControlCard(
+    activeItems: List<DownloadItemEntity>,
+    onCancelItem: (Long) -> Unit,
+    onCancelAll: () -> Unit,
+    onOpenLibraryTab: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("active_downloads_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                    Text(
+                        text = "Active Downloads (${activeItems.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                TextButton(
+                    onClick = onCancelAll,
+                    modifier = Modifier.testTag("cancel_all_downloads_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Cancel,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text("Cancel All", color = MaterialTheme.colorScheme.error)
+                }
+            }
+
+            activeItems.forEachIndexed { index, item ->
+                if (index > 0) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onOpenLibraryTab),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = item.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val detailText = buildString {
+                                append(item.providerUsed ?: item.statusEnum().label)
+                                if (item.downloadedBytes > 0L) {
+                                    append(" · ${UrlParserAndCommandBuilder.formatBytes(item.downloadedBytes)}")
+                                    if (item.totalBytes > 0L) {
+                                        append(" / ${UrlParserAndCommandBuilder.formatBytes(item.totalBytes)}")
+                                    }
+                                }
+                                if (item.speedBytesPerSec > 0L) {
+                                    append(" · ${UrlParserAndCommandBuilder.formatSpeed(item.speedBytesPerSec)}")
+                                }
+                            }
+                            Text(
+                                text = detailText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (item.progress > 0) {
+                            Text(
+                                text = "${item.progress}%",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.secondary,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 4.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = { onCancelItem(item.id) },
+                            modifier = Modifier.testTag("cancel_active_item_${item.id}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Cancel,
+                                contentDescription = "Cancel ${item.title}",
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+
+                    if (item.progress > 0 || item.totalBytes > 0L) {
+                        LinearProgressIndicator(
+                            progress = { (item.progress.coerceIn(0, 100)) / 100f },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(999.dp)),
+                            color = MaterialTheme.colorScheme.secondary,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(999.dp)),
+                            color = MaterialTheme.colorScheme.secondary,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecentItemRow(
+    item: DownloadItemEntity,
+    onClick: () -> Unit,
+    onCancel: () -> Unit,
+    onRetry: () -> Unit
+) {
+    val status = item.statusEnum()
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(18.dp),
@@ -1216,37 +1412,79 @@ private fun RecentItemRow(item: DownloadItemEntity, onClick: () -> Unit) {
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
-            modifier = Modifier.padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            MediaThumbnail(
-                thumbnailUrl = item.thumbnailUrl,
-                linkType = item.linkTypeEnum(),
-                modifier = Modifier.size(width = 72.dp, height = 50.dp)
-            )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text(
-                    text = item.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                MediaThumbnail(
+                    thumbnailUrl = item.thumbnailUrl,
+                    linkType = item.linkTypeEnum(),
+                    modifier = Modifier.size(width = 72.dp, height = 50.dp)
                 )
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    DownloadStatusBadge(status = item.statusEnum())
                     Text(
-                        text = item.providerUsed ?: item.author,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        text = item.title,
+                        style = MaterialTheme.typography.titleSmall,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        DownloadStatusBadge(status = status)
+                        Text(
+                            text = item.providerUsed ?: item.author,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                if (status.isActive) {
+                    IconButton(
+                        onClick = onCancel,
+                        modifier = Modifier.testTag("recent_cancel_${item.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Cancel,
+                            contentDescription = "Cancel ${item.title}",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
+                } else if (status.name == "FAILED" || status.name == "CANCELLED") {
+                    IconButton(
+                        onClick = onRetry,
+                        modifier = Modifier.testTag("recent_retry_${item.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Retry ${item.title}",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+            if (status.isActive) {
+                if (item.progress > 0 || item.totalBytes > 0L) {
+                    LinearProgressIndicator(
+                        progress = { (item.progress.coerceIn(0, 100)) / 100f },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(999.dp))
                     )
                 }
             }

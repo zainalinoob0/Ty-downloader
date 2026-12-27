@@ -18,6 +18,7 @@ class ClipFetchApp : Application() {
         super.onCreate()
         container = AppContainer(this)
         appScope.launch {
+            container.downloadRepository.ensureDefaultProvidersSeeded()
             val prefs = container.preferencesRepository.preferencesFlow.first()
             if (prefs.localApiServerEnabled) {
                 container.localApiServer.start(

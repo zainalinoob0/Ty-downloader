@@ -169,6 +169,8 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
     val search by viewModel.librarySearch.collectAsStateWithLifecycle()
     val selectedDetailId by viewModel.selectedDetailItemId.collectAsStateWithLifecycle()
     val serverHealth by viewModel.serverHealth.collectAsStateWithLifecycle()
+    val checkingProviderIds by viewModel.checkingProviderIds.collectAsStateWithLifecycle()
+    val isCheckingAllProviders by viewModel.isCheckingAllProviders.collectAsStateWithLifecycle()
 
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: ClipFetchRoutes.FETCH
@@ -299,6 +301,10 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
                             onSaveBulkCli = viewModel::saveBulkCliAndCopy,
                             autoDownloadAfterSelect = preferences.autoDownloadAfterSelect,
                             onAutoDownloadChanged = viewModel::saveAutoDownloadAfterSelect,
+                            onCancelItem = viewModel::cancelItem,
+                            onCancelAll = viewModel::cancelAllDownloads,
+                            onRetryItem = viewModel::retryItem,
+                            onRetryAllFailed = viewModel::retryAllFailed,
                             onOpenServerTab = { navigateTo(ClipFetchRoutes.SERVER) },
                             onOpenLibraryTab = { navigateTo(ClipFetchRoutes.LIBRARY) }
                         )
@@ -340,12 +346,20 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
                             localApiStatus = localApiStatus,
                             serverHealth = serverHealth,
                             localProviders = localProviders,
+                            checkingProviderIds = checkingProviderIds,
+                            isCheckingAllProviders = isCheckingAllProviders,
                             onLocalApiEnabledChanged = viewModel::setLocalApiServerEnabled,
                             onLocalApiAllowLanChanged = viewModel::setLocalApiAllowLan,
                             onRestartLocalApiServer = viewModel::restartLocalApiServer,
                             onSaveAndTestServer = viewModel::saveAndTestServer,
                             onReloadRemoteProviders = viewModel::reloadRemoteProviders,
                             onSaveLocalProvider = viewModel::saveLocalProvider,
+                            onUpdateLocalProvider = viewModel::updateLocalProvider,
+                            onSaveProviderApiKey = viewModel::saveProviderApiKey,
+                            onCheckProvider = viewModel::checkProvider,
+                            onCheckAllProviders = viewModel::checkAllProviders,
+                            onResetProviderUsage = viewModel::resetProviderUsage,
+                            onRestoreDefaultProviders = viewModel::restoreDefaultProviders,
                             onToggleLocalProvider = viewModel::setLocalProviderEnabled,
                             onDeleteLocalProvider = viewModel::deleteLocalProvider,
                             onResetProviderHealth = viewModel::resetAllProviderHealth,

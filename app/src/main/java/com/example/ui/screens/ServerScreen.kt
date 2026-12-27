@@ -33,9 +33,12 @@ import androidx.compose.material.icons.rounded.DataObject
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Visibility
@@ -50,6 +53,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -65,6 +69,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -107,12 +112,20 @@ fun ServerScreen(
     localApiStatus: LocalApiServerStatus,
     serverHealth: ServerHealth,
     localProviders: List<CustomProviderEntity>,
+    checkingProviderIds: Set<Long>,
+    isCheckingAllProviders: Boolean,
     onLocalApiEnabledChanged: (Boolean) -> Unit,
     onLocalApiAllowLanChanged: (Boolean) -> Unit,
     onRestartLocalApiServer: (String, Boolean) -> Unit,
     onSaveAndTestServer: (String, String) -> Unit,
     onReloadRemoteProviders: () -> Unit,
     onSaveLocalProvider: (CustomProviderEntity) -> Unit,
+    onUpdateLocalProvider: (CustomProviderEntity) -> Unit,
+    onSaveProviderApiKey: (Long, String, String) -> Unit,
+    onCheckProvider: (CustomProviderEntity) -> Unit,
+    onCheckAllProviders: () -> Unit,
+    onResetProviderUsage: (Long, String) -> Unit,
+    onRestoreDefaultProviders: () -> Unit,
     onToggleLocalProvider: (Long, Boolean) -> Unit,
     onDeleteLocalProvider: (Long, String) -> Unit,
     onResetProviderHealth: () -> Unit,
@@ -147,6 +160,7 @@ fun ServerScreen(
     var showClearDialog by remember { mutableStateOf(false) }
     var showAddProviderDialog by remember { mutableStateOf(false) }
     var showImportJsonDialog by remember { mutableStateOf(false) }
+    var editingProvider by remember { mutableStateOf<CustomProviderEntity?>(null) }
     var activeRecipeTab by remember { mutableStateOf(ApiRecipeTab.CURL) }
 
     LaunchedEffect(preferences.companionServerUrl, preferences.apiToken, preferences.externalApiKey, preferences.localApiServerPort) {
@@ -516,21 +530,48 @@ fun ServerScreen(
                         modifier = Modifier.padding(18.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
+                        val totalRequests = localProviders.sumOf { it.totalRequests }
+                        val totalSuccesses = localProviders.sumOf { it.totalSuccesses }
+                        val configuredCount = localProviders.count { it.authType == "none" || it.apiKey.isNotBlank() }
+                        val healthyCount = localProviders.count {
+                            it.lastCheckStatus == "Healthy" || it.lastCheckStatus == "Reachable"
+                        }
+                        val defaultsPresent = localProviders.count { it.isBuiltInDefault }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                                 Icon(Icons.Rounded.Autorenew, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                                 Spacer(Modifier.width(8.dp))
                                 Text("Auto-Rotation API Pool", style = MaterialTheme.typography.titleLarge)
                             }
                             Text(
-                                text = "${localProviders.count { it.enabled }} active",
+                                text = "$configuredCount/${localProviders.size} keyed",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.secondary
                             )
+                        }
+
+                        // Compact usage & checker summary strip
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                UsageStatItem(label = "Total Calls", value = totalRequests.toString())
+                                UsageStatItem(label = "Succeeded", value = totalSuccesses.toString(), accent = MaterialTheme.colorScheme.secondary)
+                                UsageStatItem(label = "Keys Set", value = "$configuredCount/${localProviders.size}")
+                                UsageStatItem(label = "Checked OK", value = healthyCount.toString(), accent = MaterialTheme.colorScheme.primary)
+                            }
                         }
 
                         PrefsSwitchRow(
@@ -569,6 +610,46 @@ fun ServerScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Button(
+                                onClick = onCheckAllProviders,
+                                enabled = !isCheckingAllProviders && localProviders.isNotEmpty(),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("check_all_apis_button")
+                            ) {
+                                if (isCheckingAllProviders) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Checking...")
+                                } else {
+                                    Icon(Icons.Rounded.NetworkCheck, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Check All APIs")
+                                }
+                            }
+                            if (defaultsPresent < 6) {
+                                OutlinedButton(
+                                    onClick = onRestoreDefaultProviders,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("restore_default_apis_button")
+                                ) {
+                                    Icon(Icons.Rounded.Restore, contentDescription = "Restore default APIs", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilledTonalButton(
                                 onClick = { showAddProviderDialog = true },
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier
@@ -611,17 +692,32 @@ fun ServerScreen(
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text(
-                                    text = "Add 2+ custom API providers to enable automatic failover rotation when any API hits rate limits or errors.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(14.dp)
-                                )
+                                Column(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "Add custom APIs or restore the 6 pre-configured free-tier services (SaverAPI, FastSaver, SaveAPI, TrueScrape, HuntAPI, Apify).",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    TextButton(onClick = onRestoreDefaultProviders) {
+                                        Text("Restore Default APIs")
+                                    }
+                                }
                             }
                         } else {
+                            Text(
+                                text = "Default APIs are pre-loaded below. Tap Key/Edit on any service to paste your free key and verify it with Check.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                             localProviders.forEach { provider ->
                                 LocalProviderCard(
                                     provider = provider,
+                                    isChecking = checkingProviderIds.contains(provider.id),
+                                    onCheck = { onCheckProvider(provider) },
+                                    onEdit = { editingProvider = provider },
                                     onToggle = { enabled -> onToggleLocalProvider(provider.id, enabled) },
                                     onDelete = { onDeleteLocalProvider(provider.id, provider.name) }
                                 )
@@ -982,6 +1078,32 @@ fun ServerScreen(
         )
     }
 
+    editingProvider?.let { target ->
+        EditProviderDialog(
+            provider = target,
+            onDismiss = { editingProvider = null },
+            onSave = { updated ->
+                if (updated.apiKey != target.apiKey &&
+                    updated.requestUrl == target.requestUrl &&
+                    updated.healthCheckUrl == target.healthCheckUrl
+                ) {
+                    onSaveProviderApiKey(target.id, target.name, updated.apiKey)
+                } else {
+                    onUpdateLocalProvider(updated)
+                }
+                editingProvider = null
+            },
+            onResetUsage = {
+                onResetProviderUsage(target.id, target.name)
+                editingProvider = null
+            },
+            onCheck = {
+                onCheckProvider(target)
+                editingProvider = null
+            }
+        )
+    }
+
     if (showClearDialog) {
         AlertDialog(
             onDismissRequest = { showClearDialog = false },
@@ -1006,25 +1128,74 @@ fun ServerScreen(
 }
 
 @Composable
+private fun UsageStatItem(
+    label: String,
+    value: String,
+    accent: Color = MaterialTheme.colorScheme.onSurface
+) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            color = accent
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
 private fun LocalProviderCard(
     provider: CustomProviderEntity,
+    isChecking: Boolean,
+    onCheck: () -> Unit,
+    onEdit: () -> Unit,
     onToggle: (Boolean) -> Unit,
     onDelete: () -> Unit
 ) {
     val now = System.currentTimeMillis()
     val remainingSec = ((provider.cooldownUntil - now) / 1000L).coerceAtLeast(0L)
     val inCooldown = remainingSec > 0L
+    val needsKey = provider.authType != "none" && provider.apiKey.isBlank()
+
+    val (statusLabel, statusColor) = when {
+        inCooldown -> "Cooldown · ${remainingSec}s" to MaterialTheme.colorScheme.error
+        provider.lastCheckStatus == "Healthy" || provider.lastCheckStatus == "Reachable" -> {
+            val lat = provider.lastCheckLatencyMs?.takeIf { it > 0L }?.let { " · ${it}ms" }.orEmpty()
+            "${provider.lastCheckStatus}$lat" to MaterialTheme.colorScheme.secondary
+        }
+        !provider.lastCheckStatus.isNullOrBlank() && provider.lastCheckStatus != "Key needed" -> {
+            provider.lastCheckStatus to MaterialTheme.colorScheme.error
+        }
+        needsKey -> "Key needed" to MaterialTheme.colorScheme.tertiary
+        provider.totalSuccesses > 0 && provider.consecutiveFailures == 0 -> "Ready" to MaterialTheme.colorScheme.secondary
+        else -> "Configured" to MaterialTheme.colorScheme.onSurfaceVariant
+    }
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         border = BorderStroke(
             width = 1.dp,
-            color = if (inCooldown) MaterialTheme.colorScheme.error.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant
+            color = when {
+                inCooldown -> MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                needsKey -> MaterialTheme.colorScheme.outlineVariant
+                provider.lastCheckStatus == "Healthy" -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)
+                else -> MaterialTheme.colorScheme.outlineVariant
+            }
         ),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("provider_card_${provider.name.lowercase()}")
     ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1050,7 +1221,29 @@ private fun LocalProviderCard(
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                             )
                         }
+                        Surface(
+                            color = statusColor.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Text(
+                                text = statusLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = statusColor,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
                     }
+
+                    if (provider.freeTierLabel.isNotBlank()) {
+                        Text(
+                            text = "Free tier: ${provider.freeTierLabel}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
                     Text(
                         text = provider.requestUrl,
                         style = MaterialTheme.typography.bodySmall,
@@ -1058,48 +1251,228 @@ private fun LocalProviderCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        val healthLabel = when {
-                            inCooldown -> "Cooldown · ${remainingSec}s"
-                            provider.totalSuccesses > 0 -> "${provider.totalSuccesses} OK · ${provider.totalFailures} fail"
-                            provider.totalFailures > 0 -> "${provider.totalFailures} fail"
-                            else -> "Ready"
-                        }
-                        val healthColor = when {
-                            inCooldown -> MaterialTheme.colorScheme.error
-                            provider.totalSuccesses > 0 && provider.consecutiveFailures == 0 -> MaterialTheme.colorScheme.secondary
-                            provider.totalFailures > 0 -> MaterialTheme.colorScheme.tertiary
-                            else -> MaterialTheme.colorScheme.onSurfaceVariant
-                        }
-                        Surface(
-                            color = healthColor.copy(alpha = 0.14f),
-                            shape = RoundedCornerShape(999.dp)
-                        ) {
-                            Text(
-                                text = healthLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = healthColor,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                            )
-                        }
-                    }
                 }
-                Switch(checked = provider.enabled, onCheckedChange = onToggle)
-                IconButton(onClick = onDelete) {
-                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete ${provider.name}")
+                Switch(
+                    checked = provider.enabled,
+                    onCheckedChange = onToggle,
+                    modifier = Modifier.testTag("toggle_provider_${provider.name.lowercase()}")
+                )
+            }
+
+            // Usage bar and call statistics
+            val usageLine = if (provider.monthlyQuotaCredits > 0) {
+                val pct = ((provider.creditsUsed * 100f) / provider.monthlyQuotaCredits).toInt().coerceIn(0, 100)
+                "Usage: ${provider.creditsUsed} / ${provider.monthlyQuotaCredits} credits ($pct%) · ${provider.totalSuccesses} OK · ${provider.totalFailures} fail"
+            } else {
+                "Usage: ${provider.totalRequests} call${if (provider.totalRequests == 1) "" else "s"} · ${provider.totalSuccesses} OK · ${provider.totalFailures} fail"
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = usageLine,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (provider.monthlyQuotaCredits > 0) {
+                    val ratio = (provider.creditsUsed.toFloat() / provider.monthlyQuotaCredits.toFloat()).coerceIn(0f, 1f)
+                    LinearProgressIndicator(
+                        progress = { ratio },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(999.dp)),
+                        color = if (ratio > 0.85f) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                    )
                 }
             }
+
             if (!provider.lastError.isNullOrBlank()) {
                 Text(
-                    text = "Last error: ${provider.lastError}",
+                    text = provider.lastError,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.error,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
+
+            // Actions bar with 48dp touch targets
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = onCheck,
+                    enabled = !isChecking,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("check_provider_${provider.name.lowercase()}")
+                ) {
+                    if (isChecking) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Checking")
+                    } else {
+                        Icon(Icons.Rounded.NetworkCheck, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Check")
+                    }
+                }
+                FilledTonalButton(
+                    onClick = onEdit,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("edit_provider_${provider.name.lowercase()}")
+                ) {
+                    Icon(
+                        imageVector = if (needsKey) Icons.Rounded.Key else Icons.Rounded.Edit,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (needsKey) "Add Key" else "Key / Edit")
+                }
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier.testTag("delete_provider_${provider.name.lowercase()}")
+                ) {
+                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete ${provider.name}")
+                }
+            }
         }
     }
+}
+
+@Composable
+private fun EditProviderDialog(
+    provider: CustomProviderEntity,
+    onDismiss: () -> Unit,
+    onSave: (CustomProviderEntity) -> Unit,
+    onResetUsage: () -> Unit,
+    onCheck: () -> Unit
+) {
+    var apiKey by remember(provider.id) { mutableStateOf(provider.apiKey) }
+    var requestUrl by remember(provider.id) { mutableStateOf(provider.requestUrl) }
+    var healthUrl by remember(provider.id) { mutableStateOf(provider.healthCheckUrl) }
+    var priority by remember(provider.id) { mutableStateOf(provider.priority.toString()) }
+    var keyVisible by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Configure ${provider.name}") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (provider.freeTierLabel.isNotBlank()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Free Tier: ${provider.freeTierLabel}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            if (provider.docsUrl.isNotBlank()) {
+                                Text(
+                                    text = "Get key: ${provider.docsUrl}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = apiKey,
+                    onValueChange = { apiKey = it },
+                    label = { Text("API Key (${provider.authName.ifBlank { "token" }})") },
+                    placeholder = { Text("Paste your free API key") },
+                    singleLine = true,
+                    visualTransformation = if (keyVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { keyVisible = !keyVisible }) {
+                            Icon(
+                                imageVector = if (keyVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = "Toggle key visibility"
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("edit_provider_key_input")
+                )
+
+                OutlinedTextField(
+                    value = requestUrl,
+                    onValueChange = { requestUrl = it },
+                    label = { Text("Download Endpoint URL") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = healthUrl,
+                    onValueChange = { healthUrl = it },
+                    label = { Text("Health / Balance URL (optional)") },
+                    placeholder = { Text("Used by API Checker") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = priority,
+                    onValueChange = { priority = it.filter { ch -> ch.isDigit() }.take(3) },
+                    label = { Text("Priority (lower runs first)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = onCheck) {
+                        Text("Check Now")
+                    }
+                    TextButton(onClick = onResetUsage) {
+                        Text("Reset Usage")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = requestUrl.startsWith("http"),
+                onClick = {
+                    onSave(
+                        provider.copy(
+                            apiKey = apiKey.trim(),
+                            requestUrl = requestUrl.trim(),
+                            healthCheckUrl = healthUrl.trim(),
+                            priority = priority.toIntOrNull() ?: provider.priority,
+                            consecutiveFailures = 0,
+                            cooldownUntil = 0L,
+                            lastError = null
+                        )
+                    )
+                },
+                modifier = Modifier.testTag("save_provider_edit_button")
+            ) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }
 
 @Composable

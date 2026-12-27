@@ -236,4 +236,45 @@ class ExampleRobolectricTest {
             }
         }
     }
+
+    @Test
+    fun `default provider catalog seeds all 6 services and skips keyless providers in rotation`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val app = context as ClipFetchApp
+        val repo = app.container.downloadRepository
+        val engine = CustomProviderEngine(OkHttpClient())
+
+        val defaults = com.example.data.remote.DefaultProvidersCatalog.defaultProviders()
+        val expectedNames = setOf("SaverAPI", "FastSaver", "SaveAPI", "TrueScrape", "HuntAPI", "Apify")
+        assertEquals(expectedNames, defaults.map { it.name }.toSet())
+        assertEquals(1000, defaults.first { it.name == "FastSaver" }.monthlyQuotaCredits)
+        assertEquals(1000, defaults.first { it.name == "SaveAPI" }.monthlyQuotaCredits)
+        assertEquals(1000, defaults.first { it.name == "TrueScrape" }.monthlyQuotaCredits)
+
+        // All defaults require keys and start blank, so rotation must skip them until configured
+        val rotatedBeforeKey = engine.orderProvidersForRotation("https://youtu.be/dQw4w9WgXcQ", defaults)
+        assertTrue("Expected keyless auth-required providers to be skipped", rotatedBeforeKey.isEmpty())
+
+        // Once a user enters a key on FastSaver, rotation picks it up
+        val withKey = defaults.map { if (it.name == "FastSaver") it.copy(apiKey = "test_key_123") else it }
+        val rotatedAfterKey = engine.orderProvidersForRotation("https://youtu.be/dQw4w9WgXcQ", withKey)
+        assertEquals(1, rotatedAfterKey.size)
+        assertEquals("FastSaver", rotatedAfterKey[0].name)
+
+        kotlinx.coroutines.runBlocking {
+            val checkBlank = engine.checkProviderHealth(defaults.first { it.name == "SaverAPI" })
+            assertEquals(false, checkBlank.ok)
+            assertEquals("Key needed", checkBlank.statusLabel)
+
+            // Idempotent seeding preserves user edits/API keys
+            repo.ensureDefaultProvidersSeeded()
+            val fastSaver = repo.getLocalProvidersSnapshot().first { it.name == "FastSaver" }
+            repo.updateProviderApiKey(fastSaver.id, "my_saved_key")
+            repo.ensureDefaultProvidersSeeded()
+            val fastSaverReloaded = repo.getLocalProvidersSnapshot().first { it.name == "FastSaver" }
+            assertEquals("my_saved_key", fastSaverReloaded.apiKey)
+            // Clean up
+            repo.updateProviderApiKey(fastSaver.id, "")
+        }
+    }
 }

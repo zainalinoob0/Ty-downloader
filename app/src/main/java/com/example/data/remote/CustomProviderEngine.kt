@@ -24,6 +24,14 @@ data class ProviderCallResult(
     val thumbnail: String? = null
 )
 
+data class ProviderCheckResult(
+    val ok: Boolean,
+    val statusLabel: String,
+    val latencyMs: Long,
+    val message: String,
+    val remoteCreditsRemaining: Int? = null
+)
+
 class CustomProviderEngine(
     private val okHttpClient: OkHttpClient
 ) {
@@ -63,19 +71,23 @@ class CustomProviderEngine(
             .sortedBy { it.priority }
     }
 
+    fun isConfigured(entry: CustomProviderEntity): Boolean {
+        val authType = ProviderAuthType.fromApi(entry.authType)
+        return authType == ProviderAuthType.NONE || entry.apiKey.isNotBlank()
+    }
+
     /**
-     * Orders matching providers for resilient auto-rotation:
-     * 1. Healthy providers (not currently in cooldown) come before cooling-down providers.
-     * 2. Within each group, sorted by priority ASC, then fewest consecutive failures ASC.
-     * If all matching providers are cooling down, still returns them as a last resort so
-     * a user is never permanently stuck.
+     * Orders matching configured providers for resilient auto-rotation:
+     * 1. Skips providers that require an API key when no key has been entered yet.
+     * 2. Healthy providers (not currently in cooldown) come before cooling-down providers.
+     * 3. Within each group, sorted by priority ASC, then fewest consecutive failures ASC.
      */
     fun orderProvidersForRotation(
         url: String,
         providers: List<CustomProviderEntity>,
         nowMs: Long = System.currentTimeMillis()
     ): List<CustomProviderEntity> {
-        val matched = matchingProviders(url, providers)
+        val matched = matchingProviders(url, providers).filter { isConfigured(it) }
         val healthy = matched
             .filter { it.cooldownUntil <= nowMs }
             .sortedWith(compareBy<CustomProviderEntity> { it.priority }.thenBy { it.consecutiveFailures })
@@ -83,6 +95,137 @@ class CustomProviderEngine(
             .filter { it.cooldownUntil > nowMs }
             .sortedWith(compareBy<CustomProviderEntity> { it.cooldownUntil }.thenBy { it.priority })
         return healthy + cooling
+    }
+
+    suspend fun checkProviderHealth(entry: CustomProviderEntity): ProviderCheckResult =
+        withContext(Dispatchers.IO) {
+            if (!isConfigured(entry)) {
+                return@withContext ProviderCheckResult(
+                    ok = false,
+                    statusLabel = "Key needed",
+                    latencyMs = 0L,
+                    message = "Add your free API key to enable ${entry.name}."
+                )
+            }
+
+            val probeUrl = entry.healthCheckUrl.trim().ifBlank { entry.requestUrl.trim() }
+            val baseHttpUrl = probeUrl.toHttpUrlOrNull()
+                ?: return@withContext ProviderCheckResult(
+                    ok = false,
+                    statusLabel = "Invalid URL",
+                    latencyMs = 0L,
+                    message = "${entry.name}: invalid endpoint URL"
+                )
+
+            val urlBuilder = baseHttpUrl.newBuilder()
+            val headers = parseStringMap(entry.headersJson).toMutableMap()
+            val authType = ProviderAuthType.fromApi(entry.authType)
+            val authName = entry.authName.trim()
+            val key = entry.apiKey.trim()
+
+            if (authName.isNotEmpty() && key.isNotEmpty()) {
+                when (authType) {
+                    ProviderAuthType.QUERY -> urlBuilder.setQueryParameter(authName, key)
+                    ProviderAuthType.HEADER -> headers[authName] = key
+                    ProviderAuthType.BODY -> Unit
+                    ProviderAuthType.NONE -> Unit
+                }
+            }
+
+            val reqBuilder = Request.Builder().url(urlBuilder.build()).get()
+            headers.forEach { (k, v) ->
+                reqBuilder.header(k, v)
+            }
+            if (!headers.keys.any { it.equals("User-Agent", ignoreCase = true) }) {
+                reqBuilder.header("User-Agent", "ClipFetch/1.0")
+            }
+
+            val startNs = System.nanoTime()
+            try {
+                okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
+                    val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                    val code = response.code
+                    val rawBody = response.body?.string().orEmpty()
+                    val json = runCatching { parseAnyJson(rawBody) }.getOrNull()
+                    val hasDedicatedHealthUrl = entry.healthCheckUrl.isNotBlank()
+
+                    when {
+                        code in 200..299 -> {
+                            val remaining = extractRemainingCredits(json)
+                            val msg = if (remaining != null) {
+                                "${entry.name} healthy (${latencyMs}ms) · $remaining credits left"
+                            } else {
+                                "${entry.name} healthy (${latencyMs}ms)"
+                            }
+                            ProviderCheckResult(
+                                ok = true,
+                                statusLabel = "Healthy",
+                                latencyMs = latencyMs,
+                                message = msg,
+                                remoteCreditsRemaining = remaining
+                            )
+                        }
+                        code == 401 || code == 403 -> ProviderCheckResult(
+                            ok = false,
+                            statusLabel = "Auth error",
+                            latencyMs = latencyMs,
+                            message = "${entry.name}: API key rejected (HTTP $code)"
+                        )
+                        code == 429 -> ProviderCheckResult(
+                            ok = false,
+                            statusLabel = "Rate limited",
+                            latencyMs = latencyMs,
+                            message = "${entry.name}: quota or rate limit reached (HTTP 429)"
+                        )
+                        !hasDedicatedHealthUrl && (code == 400 || code == 422 || (code == 405 && entry.method.equals("POST", true))) -> {
+                            ProviderCheckResult(
+                                ok = true,
+                                statusLabel = "Reachable",
+                                latencyMs = latencyMs,
+                                message = "${entry.name} reachable (${latencyMs}ms · HTTP $code)"
+                            )
+                        }
+                        else -> ProviderCheckResult(
+                            ok = false,
+                            statusLabel = "HTTP $code",
+                            latencyMs = latencyMs,
+                            message = "${entry.name} returned HTTP $code"
+                        )
+                    }
+                }
+            } catch (ex: Exception) {
+                val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                ProviderCheckResult(
+                    ok = false,
+                    statusLabel = "Unreachable",
+                    latencyMs = latencyMs,
+                    message = "${entry.name}: ${ex.message ?: "connection failed"}"
+                )
+            }
+        }
+
+    private fun extractRemainingCredits(root: Any?): Int? {
+        if (root == null) return null
+        val paths = listOf(
+            "remaining",
+            "credits_remaining",
+            "credits",
+            "balance",
+            "data.remaining",
+            "data.credits_remaining",
+            "data.credits",
+            "data.balance"
+        )
+        for (path in paths) {
+            val value = dig(root, path) ?: continue
+            val asInt = when (value) {
+                is Number -> value.toInt()
+                is String -> value.toDoubleOrNull()?.toInt()
+                else -> null
+            }
+            if (asInt != null && asInt >= 0) return asInt
+        }
+        return null
     }
 
     suspend fun callProvider(

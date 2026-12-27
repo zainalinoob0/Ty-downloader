@@ -18,7 +18,9 @@ import com.example.data.model.ServerHealth
 import com.example.data.model.VideoQuality
 import com.example.data.remote.CompanionServerClient
 import com.example.data.remote.CustomProviderEngine
+import com.example.data.remote.DefaultProvidersCatalog
 import com.example.data.remote.MediaInspector
+import com.example.data.remote.ProviderCheckResult
 import com.example.domain.UrlParserAndCommandBuilder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -72,8 +74,30 @@ class DownloadRepository(
     suspend fun saveServerConfig(serverUrl: String, apiToken: String) =
         preferencesRepository.saveServerConfig(serverUrl, apiToken)
 
+    suspend fun ensureDefaultProvidersSeeded() {
+        providerDao.insertIgnoreAll(DefaultProvidersCatalog.defaultProviders())
+    }
+
+    suspend fun restoreDefaultProviders(): Int {
+        val existingNames = providerDao.getAll().map { it.name }.toSet()
+        val missing = DefaultProvidersCatalog.defaultProviders().filterNot { it.name in existingNames }
+        if (missing.isNotEmpty()) {
+            providerDao.insertIgnoreAll(missing)
+        }
+        return missing.size
+    }
+
     suspend fun upsertLocalProvider(provider: CustomProviderEntity): Long =
         providerDao.upsert(provider)
+
+    suspend fun updateLocalProvider(provider: CustomProviderEntity) =
+        providerDao.update(provider)
+
+    suspend fun updateProviderApiKey(id: Long, apiKey: String) =
+        providerDao.updateApiKey(id, apiKey.trim())
+
+    suspend fun resetProviderUsage(id: Long) =
+        providerDao.resetUsage(id)
 
     suspend fun setLocalProviderEnabled(id: Long, enabled: Boolean) =
         providerDao.setEnabled(id, enabled)
@@ -83,6 +107,26 @@ class DownloadRepository(
 
     suspend fun resetAllProviderHealth() =
         providerDao.resetAllHealth()
+
+    fun isProviderConfigured(provider: CustomProviderEntity): Boolean =
+        customProviderEngine.isConfigured(provider)
+
+    suspend fun checkProvider(provider: CustomProviderEntity): ProviderCheckResult {
+        val result = customProviderEngine.checkProviderHealth(provider)
+        val now = System.currentTimeMillis()
+        providerDao.updateCheckResult(
+            id = provider.id,
+            status = result.statusLabel,
+            latencyMs = result.latencyMs,
+            checkedAt = now,
+            lastError = if (result.ok) null else result.message
+        )
+        if (result.remoteCreditsRemaining != null && provider.monthlyQuotaCredits > 0) {
+            val used = (provider.monthlyQuotaCredits - result.remoteCreditsRemaining).coerceAtLeast(0)
+            providerDao.setCreditsUsed(provider.id, used)
+        }
+        return result
+    }
 
     suspend fun importProvidersJson(rawJson: String): Result<Int> {
         return customProviderEngine.parseProvidersJson(rawJson).map { list ->
@@ -304,7 +348,8 @@ class DownloadRepository(
         return ids
     }
 
-    suspend fun hasEnabledLocalProvider(): Boolean = providerDao.getEnabledProviders().isNotEmpty()
+    suspend fun hasEnabledLocalProvider(): Boolean =
+        providerDao.getEnabledProviders().any { customProviderEngine.isConfigured(it) }
 
     suspend fun cancelAllActive(): Int {
         val activeIds = runningJobs.keys.toList()
