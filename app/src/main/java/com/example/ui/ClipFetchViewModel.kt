@@ -1,0 +1,788 @@
+package com.example.ui
+
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.data.DownloadRepository
+import com.example.data.local.CustomProviderEntity
+import com.example.data.local.DownloadItemEntity
+import com.example.data.local.LocalDownloadedFile
+import com.example.data.local.PreferencesRepository
+import com.example.data.model.AppPreferences
+import com.example.data.model.DownloadFormat
+import com.example.data.model.DownloadOptions
+import com.example.data.model.DownloadStatus
+import com.example.data.model.InspectedMedia
+import com.example.data.model.LinkType
+import com.example.data.model.LocalApiServerStatus
+import com.example.data.model.ServerHealth
+import com.example.data.model.ServerHealthState
+import com.example.data.model.ThemeMode
+import com.example.data.model.VideoQuality
+import com.example.data.remote.LocalApiServer
+import com.example.domain.UrlParserAndCommandBuilder
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.UUID
+
+enum class LibraryFilter(val label: String) {
+    ALL("All"),
+    ACTIVE("Active"),
+    SAVED("Saved"),
+    CLI_QUEUE("CLI Queue"),
+    FAILED("Failed")
+}
+
+sealed interface InspectUiState {
+    data object Idle : InspectUiState
+    data object Loading : InspectUiState
+    data class Success(val media: InspectedMedia) : InspectUiState
+    data class Error(val message: String) : InspectUiState
+}
+
+data class FetchUiState(
+    val urlInput: String = "",
+    val detectedLinkType: LinkType? = null,
+    val inspectState: InspectUiState = InspectUiState.Idle,
+    val options: DownloadOptions = DownloadOptions(),
+    val isSubmittingAction: Boolean = false,
+    val bulkMode: Boolean = false,
+    val bulkInput: String = "",
+    val bulkUrlsDetected: List<String> = emptyList(),
+    val channelTargetTab: String = "videos"
+)
+
+sealed interface UiEvent {
+    data class ShowMessage(val message: String) : UiEvent
+    data class CopyText(val label: String, val text: String) : UiEvent
+    data object SwitchToLibrary : UiEvent
+    data object SwitchToFetch : UiEvent
+}
+
+class ClipFetchViewModel(
+    private val repository: DownloadRepository,
+    private val preferencesRepository: PreferencesRepository,
+    private val localApiServer: LocalApiServer
+) : ViewModel() {
+
+    val localApiStatus: StateFlow<LocalApiServerStatus> = localApiServer.status
+
+    val preferences: StateFlow<AppPreferences> = repository.preferencesFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = AppPreferences()
+    )
+
+    val libraryItems: StateFlow<List<DownloadItemEntity>> = repository.itemsFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = emptyList()
+    )
+
+    val customProviders: StateFlow<List<CustomProviderEntity>> = repository.customProvidersFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = emptyList()
+    )
+
+    val folderDisplayPath: String = repository.folderDisplayPath
+
+    private val _folderFiles = MutableStateFlow<List<LocalDownloadedFile>>(emptyList())
+    val folderFiles: StateFlow<List<LocalDownloadedFile>> = _folderFiles.asStateFlow()
+
+    private val _isScanningFolder = MutableStateFlow(false)
+    val isScanningFolder: StateFlow<Boolean> = _isScanningFolder.asStateFlow()
+
+    private val _fetchState = MutableStateFlow(FetchUiState())
+    val fetchState: StateFlow<FetchUiState> = _fetchState.asStateFlow()
+
+    private val _libraryFilter = MutableStateFlow(LibraryFilter.ALL)
+    val libraryFilter: StateFlow<LibraryFilter> = _libraryFilter.asStateFlow()
+
+    private val _librarySearch = MutableStateFlow("")
+    val librarySearch: StateFlow<String> = _librarySearch.asStateFlow()
+
+    private val _selectedDetailItemId = MutableStateFlow<Long?>(null)
+    val selectedDetailItemId: StateFlow<Long?> = _selectedDetailItemId.asStateFlow()
+
+    private val _serverHealth = MutableStateFlow(ServerHealth())
+    val serverHealth: StateFlow<ServerHealth> = _serverHealth.asStateFlow()
+
+    private val _events = MutableSharedFlow<UiEvent>()
+    val events: SharedFlow<UiEvent> = _events.asSharedFlow()
+
+    init {
+        viewModelScope.launch {
+            val initial = repository.preferencesFlow.first()
+            _fetchState.update { state ->
+                state.copy(
+                    options = DownloadOptions(
+                        format = initial.defaultFormat,
+                        quality = initial.defaultQuality,
+                        includeSubtitles = initial.defaultSubtitles,
+                        embedThumbnail = initial.defaultEmbedThumbnail,
+                        numberPlaylist = initial.defaultNumberPlaylist
+                    )
+                )
+            }
+            if (initial.companionServerUrl.isNotBlank()) {
+                testServerConnection(initial.companionServerUrl, initial.apiToken, silent = true)
+            }
+            refreshDownloadedFolder()
+        }
+    }
+
+    fun refreshDownloadedFolder() {
+        viewModelScope.launch {
+            _isScanningFolder.value = true
+            try {
+                _folderFiles.value = repository.scanDownloadedFolder()
+            } finally {
+                _isScanningFolder.value = false
+            }
+        }
+    }
+
+    fun deleteDownloadedFile(file: LocalDownloadedFile) {
+        viewModelScope.launch {
+            val deleted = repository.deleteDownloadedFile(file)
+            if (deleted) {
+                _events.emit(UiEvent.ShowMessage("Deleted ${file.displayName}"))
+                refreshDownloadedFolder()
+            } else {
+                _events.emit(UiEvent.ShowMessage("Could not delete ${file.displayName}"))
+            }
+        }
+    }
+
+    fun onUrlChanged(input: String) {
+        val parsed = if (input.isNotBlank()) UrlParserAndCommandBuilder.parseLink(input) else null
+        _fetchState.update {
+            it.copy(
+                urlInput = input,
+                detectedLinkType = parsed?.linkType,
+                inspectState = if (input.isBlank()) InspectUiState.Idle else it.inspectState
+            )
+        }
+    }
+
+    fun clearUrlInput() {
+        _fetchState.update {
+            it.copy(
+                urlInput = "",
+                detectedLinkType = null,
+                inspectState = InspectUiState.Idle
+            )
+        }
+    }
+
+    fun handleIncomingSharedText(sharedText: String) {
+        val extracted = UrlParserAndCommandBuilder.extractFirstUrl(sharedText) ?: sharedText.trim()
+        if (extracted.isBlank()) return
+        onUrlChanged(extracted)
+        if (preferences.value.autoInspectOnShare) {
+            inspectCurrentUrl()
+        }
+    }
+
+    /**
+     * Handles cross-app API control deep links:
+     * clipfetch://download?url=<encoded>&format=mp4|mp3&quality=best|1080|720|480&provider=<name>&key=<token>
+     */
+    fun handleDeepLink(uri: Uri) {
+        viewModelScope.launch {
+            val prefs = repository.preferencesFlow.first()
+            if (!prefs.externalApiEnabled) {
+                _events.emit(UiEvent.ShowMessage("External API Control is disabled in Server settings."))
+                return@launch
+            }
+            if (prefs.externalApiKey.isNotBlank()) {
+                val suppliedKey = uri.getQueryParameter("key").orEmpty()
+                if (suppliedKey != prefs.externalApiKey) {
+                    _events.emit(UiEvent.ShowMessage("Rejected external API request: invalid key."))
+                    return@launch
+                }
+            }
+            val targetUrl = uri.getQueryParameter("url").orEmpty().trim()
+            if (targetUrl.isBlank()) {
+                _events.emit(UiEvent.ShowMessage("External link missing 'url' parameter."))
+                return@launch
+            }
+            val fmtParam = uri.getQueryParameter("format")?.lowercase()
+            val format = if (fmtParam == "mp3" || fmtParam == "audio") DownloadFormat.MP3 else prefs.defaultFormat
+            val qualityParam = uri.getQueryParameter("quality")?.lowercase()
+            val quality = VideoQuality.entries.firstOrNull {
+                it.keycutValue.equals(qualityParam, ignoreCase = true) ||
+                    it.label.equals(qualityParam, ignoreCase = true)
+            } ?: prefs.defaultQuality
+            val provider = uri.getQueryParameter("provider")?.takeIf { it.isNotBlank() }
+
+            val parsed = UrlParserAndCommandBuilder.parseLink(targetUrl)
+            _fetchState.update {
+                it.copy(
+                    urlInput = targetUrl,
+                    detectedLinkType = parsed?.linkType,
+                    options = it.options.copy(
+                        format = format,
+                        quality = quality,
+                        selectedProvider = provider
+                    ),
+                    inspectState = InspectUiState.Loading
+                )
+            }
+            _events.emit(UiEvent.SwitchToFetch)
+
+            val result = repository.inspectLink(targetUrl)
+            result.fold(
+                onSuccess = { media ->
+                    _fetchState.update {
+                        it.copy(
+                            detectedLinkType = media.linkType,
+                            inspectState = InspectUiState.Success(media)
+                        )
+                    }
+                    if (prefs.externalApiAutoStart) {
+                        val opts = _fetchState.value.options
+                        if (media.linkType.isDirectMedia) {
+                            repository.startDirectDownload(media, opts)
+                        } else {
+                            repository.startRoutedDownload(media, opts, prefs.companionServerUrl, prefs.apiToken)
+                        }
+                        _events.emit(UiEvent.ShowMessage("Auto-started download from external app"))
+                        _events.emit(UiEvent.SwitchToLibrary)
+                    } else {
+                        _events.emit(UiEvent.ShowMessage("Loaded link from external app"))
+                    }
+                },
+                onFailure = { ex ->
+                    _fetchState.update {
+                        it.copy(inspectState = InspectUiState.Error(ex.message ?: "Could not inspect external URL"))
+                    }
+                }
+            )
+        }
+    }
+
+    fun inspectCurrentUrl() {
+        val raw = _fetchState.value.urlInput.trim()
+        if (raw.isBlank()) {
+            _fetchState.update {
+                it.copy(inspectState = InspectUiState.Error("Paste a video, playlist, or direct media link first."))
+            }
+            return
+        }
+        viewModelScope.launch {
+            _fetchState.update { it.copy(inspectState = InspectUiState.Loading) }
+            val result = repository.inspectLink(raw)
+            result.fold(
+                onSuccess = { media ->
+                    _fetchState.update {
+                        it.copy(
+                            detectedLinkType = media.linkType,
+                            inspectState = InspectUiState.Success(media),
+                            options = if (media.linkType == LinkType.DIRECT_AUDIO) {
+                                it.options.copy(format = DownloadFormat.MP3)
+                            } else {
+                                it.options
+                            }
+                        )
+                    }
+                },
+                onFailure = { ex ->
+                    _fetchState.update {
+                        it.copy(
+                            inspectState = InspectUiState.Error(
+                                ex.message ?: "Could not inspect this URL."
+                            )
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun updateFormat(format: DownloadFormat) {
+        _fetchState.update { it.copy(options = it.options.copy(format = format)) }
+    }
+
+    fun updateQuality(quality: VideoQuality) {
+        _fetchState.update { it.copy(options = it.options.copy(quality = quality)) }
+    }
+
+    fun updateSelectedProvider(providerName: String?) {
+        _fetchState.update { it.copy(options = it.options.copy(selectedProvider = providerName)) }
+    }
+
+    fun updateIncludeSubtitles(enabled: Boolean) {
+        _fetchState.update { it.copy(options = it.options.copy(includeSubtitles = enabled)) }
+    }
+
+    fun updateEmbedThumbnail(enabled: Boolean) {
+        _fetchState.update { it.copy(options = it.options.copy(embedThumbnail = enabled)) }
+    }
+
+    fun updateNumberPlaylist(enabled: Boolean) {
+        _fetchState.update { it.copy(options = it.options.copy(numberPlaylist = enabled)) }
+    }
+
+    fun updateMaxItems(maxItems: Int?) {
+        _fetchState.update { it.copy(options = it.options.copy(maxItems = maxItems)) }
+    }
+
+    fun setBulkMode(enabled: Boolean) {
+        _fetchState.update { it.copy(bulkMode = enabled) }
+    }
+
+    fun onBulkInputChanged(text: String) {
+        val urls = UrlParserAndCommandBuilder.extractAllUrls(text)
+        _fetchState.update { it.copy(bulkInput = text, bulkUrlsDetected = urls) }
+    }
+
+    fun setChannelTargetTab(tab: String) {
+        _fetchState.update { it.copy(channelTargetTab = tab) }
+    }
+
+    fun startBulkDownload() {
+        val state = _fetchState.value
+        val urls = state.bulkUrlsDetected
+        if (urls.isEmpty()) {
+            viewModelScope.launch {
+                _events.emit(UiEvent.ShowMessage("Paste one or more video, Shorts, playlist, or channel URLs."))
+            }
+            return
+        }
+        val prefs = preferences.value
+        val hasLocal = customProviders.value.any { it.enabled }
+        val hasDirect = urls.any { UrlParserAndCommandBuilder.parseLink(it)?.linkType?.isDirectMedia == true }
+        if (!hasLocal && !hasDirect && prefs.companionServerUrl.isBlank()) {
+            viewModelScope.launch {
+                _events.emit(UiEvent.ShowMessage("Connect your localhost KeyCut server in the Server tab first."))
+            }
+            return
+        }
+        viewModelScope.launch {
+            _fetchState.update { it.copy(isSubmittingAction = true) }
+            try {
+                val count = repository.startBulkBatch(
+                    urls = urls,
+                    channelTargetTab = state.channelTargetTab,
+                    options = state.options,
+                    serverUrl = prefs.companionServerUrl,
+                    apiToken = prefs.apiToken
+                )
+                _events.emit(UiEvent.ShowMessage("Queued $count bulk download(s)"))
+                _events.emit(UiEvent.SwitchToLibrary)
+            } finally {
+                _fetchState.update { it.copy(isSubmittingAction = false) }
+            }
+        }
+    }
+
+    fun saveBulkCliAndCopy() {
+        val state = _fetchState.value
+        val urls = state.bulkUrlsDetected
+        if (urls.isEmpty()) return
+        val normalized = urls.map { raw ->
+            val parsed = UrlParserAndCommandBuilder.parseLink(raw)
+            if (parsed != null && parsed.linkType.isBulkTarget && parsed.linkType != LinkType.YOUTUBE_PLAYLIST) {
+                UrlParserAndCommandBuilder.normalizeChannelTab(parsed.canonicalUrl, state.channelTargetTab)
+            } else {
+                raw
+            }
+        }
+        val cmd = UrlParserAndCommandBuilder.buildBulkCliCommand(normalized, state.options)
+        viewModelScope.launch {
+            val count = repository.saveBulkCliQueue(urls, state.channelTargetTab, state.options)
+            _events.emit(UiEvent.CopyText("Bulk yt-dlp Script", cmd))
+            _events.emit(UiEvent.ShowMessage("Saved $count item(s) & copied bulk command"))
+        }
+    }
+
+    fun startDirectDownload() {
+        val media = (_fetchState.value.inspectState as? InspectUiState.Success)?.media ?: return
+        val options = _fetchState.value.options
+        viewModelScope.launch {
+            _fetchState.update { it.copy(isSubmittingAction = true) }
+            try {
+                repository.startDirectDownload(media, options)
+                _events.emit(UiEvent.ShowMessage("Download started — saving to Download/ClipFetch"))
+                _events.emit(UiEvent.SwitchToLibrary)
+            } finally {
+                _fetchState.update { it.copy(isSubmittingAction = false) }
+            }
+        }
+    }
+
+    fun startKeyCutDownload() {
+        val media = (_fetchState.value.inspectState as? InspectUiState.Success)?.media ?: return
+        val prefs = preferences.value
+        val options = _fetchState.value.options
+        val canRouteLocally = repository.getMatchingLocalProviders(media.canonicalUrl, customProviders.value).isNotEmpty() ||
+            (!options.selectedProvider.isNullOrBlank() && customProviders.value.any { it.name == options.selectedProvider && it.enabled })
+        if (!canRouteLocally && prefs.companionServerUrl.isBlank()) {
+            viewModelScope.launch {
+                _events.emit(UiEvent.ShowMessage("Add a custom provider or configure your KeyCut server URL in the Server tab."))
+            }
+            return
+        }
+        viewModelScope.launch {
+            _fetchState.update { it.copy(isSubmittingAction = true) }
+            try {
+                repository.startRoutedDownload(
+                    media = media,
+                    options = options,
+                    serverUrl = prefs.companionServerUrl,
+                    apiToken = prefs.apiToken
+                )
+                val target = options.selectedProvider
+                    ?: if (prefs.autoRotateOnFail) "auto-rotate pool" else "KeyCut"
+                _events.emit(UiEvent.ShowMessage("Queued via $target"))
+                _events.emit(UiEvent.SwitchToLibrary)
+            } finally {
+                _fetchState.update { it.copy(isSubmittingAction = false) }
+            }
+        }
+    }
+
+    fun saveToCliQueueAndCopy() {
+        val media = (_fetchState.value.inspectState as? InspectUiState.Success)?.media ?: return
+        val options = _fetchState.value.options
+        val cmd = UrlParserAndCommandBuilder.buildKeyCutCliCommand(media.canonicalUrl, options)
+        viewModelScope.launch {
+            repository.saveQueuedCliItem(media, options)
+            _events.emit(UiEvent.CopyText("KeyCut Command", cmd))
+            _events.emit(UiEvent.ShowMessage("Saved to queue & copied command"))
+        }
+    }
+
+    fun copyArbitraryText(label: String, text: String) {
+        viewModelScope.launch {
+            _events.emit(UiEvent.CopyText(label, text))
+        }
+    }
+
+    fun setLibraryFilter(filter: LibraryFilter) {
+        _libraryFilter.value = filter
+    }
+
+    fun setLibrarySearch(query: String) {
+        _librarySearch.value = query
+    }
+
+    fun selectDetailItem(itemId: Long?) {
+        _selectedDetailItemId.value = itemId
+    }
+
+    fun cancelItem(itemId: Long) {
+        repository.cancelItem(itemId)
+        viewModelScope.launch {
+            _events.emit(UiEvent.ShowMessage("Download cancelled"))
+        }
+    }
+
+    fun retryItem(item: DownloadItemEntity) {
+        val prefs = preferences.value
+        val linkType = LinkType.entries.firstOrNull { it.name == item.linkType } ?: LinkType.UNKNOWN
+        val hasLocal = repository.getMatchingLocalProviders(item.canonicalUrl, customProviders.value).isNotEmpty()
+        if (!linkType.isDirectMedia && !hasLocal && prefs.companionServerUrl.isBlank()) {
+            viewModelScope.launch {
+                _events.emit(UiEvent.ShowMessage("Add a local provider or configure your KeyCut server URL first."))
+            }
+            return
+        }
+        viewModelScope.launch {
+            repository.retryItem(item, prefs.companionServerUrl, prefs.apiToken)
+            _events.emit(UiEvent.ShowMessage("Retrying ${item.title}"))
+        }
+    }
+
+    fun sendQueuedItemToKeyCut(item: DownloadItemEntity) {
+        val prefs = preferences.value
+        val hasLocal = repository.getMatchingLocalProviders(item.canonicalUrl, customProviders.value).isNotEmpty()
+        if (!hasLocal && prefs.companionServerUrl.isBlank()) {
+            viewModelScope.launch {
+                _events.emit(UiEvent.ShowMessage("Add a local provider or configure your KeyCut server URL first."))
+            }
+            return
+        }
+        viewModelScope.launch {
+            repository.sendExistingToKeyCut(item, prefs.companionServerUrl, prefs.apiToken)
+            _events.emit(UiEvent.ShowMessage("Queued via KeyCut"))
+        }
+    }
+
+    fun deleteItem(itemId: Long) {
+        viewModelScope.launch {
+            if (_selectedDetailItemId.value == itemId) {
+                _selectedDetailItemId.value = null
+            }
+            repository.deleteItem(itemId)
+            _events.emit(UiEvent.ShowMessage("Removed from library"))
+        }
+    }
+
+    fun clearAllHistory() {
+        viewModelScope.launch {
+            _selectedDetailItemId.value = null
+            repository.clearAll()
+            _events.emit(UiEvent.ShowMessage("Library cleared"))
+        }
+    }
+
+    fun saveAndTestServer(serverUrl: String, apiToken: String) {
+        viewModelScope.launch {
+            repository.saveServerConfig(serverUrl, apiToken)
+            testServerConnection(serverUrl, apiToken, silent = false)
+        }
+    }
+
+    fun testServerConnection(serverUrl: String, apiToken: String, silent: Boolean = false) {
+        viewModelScope.launch {
+            if (serverUrl.isBlank()) {
+                _serverHealth.value = ServerHealth(
+                    state = ServerHealthState.UNCONFIGURED,
+                    message = "No KeyCut server configured"
+                )
+                return@launch
+            }
+            _serverHealth.value = ServerHealth(
+                state = ServerHealthState.CHECKING,
+                message = "Checking KeyCut /api/v1/health..."
+            )
+            val health = repository.checkServerHealth(serverUrl, apiToken)
+            _serverHealth.value = health
+            if (!silent) {
+                _events.emit(UiEvent.ShowMessage(health.message))
+            }
+        }
+    }
+
+    fun reloadRemoteProviders() {
+        val prefs = preferences.value
+        if (prefs.companionServerUrl.isBlank()) {
+            viewModelScope.launch {
+                _events.emit(UiEvent.ShowMessage("Configure your KeyCut server URL first."))
+            }
+            return
+        }
+        viewModelScope.launch {
+            val res = repository.reloadRemoteProviders(prefs.companionServerUrl, prefs.apiToken)
+            res.fold(
+                onSuccess = { dto ->
+                    _events.emit(UiEvent.ShowMessage("Reloaded ${dto.loaded} server provider(s)"))
+                    testServerConnection(prefs.companionServerUrl, prefs.apiToken, silent = true)
+                },
+                onFailure = { ex ->
+                    _events.emit(UiEvent.ShowMessage(ex.message ?: "Provider reload failed"))
+                }
+            )
+        }
+    }
+
+    fun saveLocalProvider(provider: CustomProviderEntity) {
+        viewModelScope.launch {
+            repository.upsertLocalProvider(provider)
+            _events.emit(UiEvent.ShowMessage("Saved provider '${provider.name}'"))
+        }
+    }
+
+    fun setLocalProviderEnabled(id: Long, enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setLocalProviderEnabled(id, enabled)
+        }
+    }
+
+    fun deleteLocalProvider(id: Long, name: String) {
+        viewModelScope.launch {
+            repository.deleteLocalProvider(id)
+            if (_fetchState.value.options.selectedProvider == name) {
+                _fetchState.update { it.copy(options = it.options.copy(selectedProvider = null)) }
+            }
+            _events.emit(UiEvent.ShowMessage("Deleted provider '$name'"))
+        }
+    }
+
+    fun resetAllProviderHealth() {
+        viewModelScope.launch {
+            repository.resetAllProviderHealth()
+            _events.emit(UiEvent.ShowMessage("Cleared all provider cooldowns & failure counts"))
+        }
+    }
+
+    fun importProvidersJson(rawJson: String) {
+        viewModelScope.launch {
+            val res = repository.importProvidersJson(rawJson)
+            res.fold(
+                onSuccess = { count ->
+                    _events.emit(UiEvent.ShowMessage("Imported $count custom provider(s)"))
+                },
+                onFailure = { ex ->
+                    _events.emit(UiEvent.ShowMessage("Import error: ${ex.message}"))
+                }
+            )
+        }
+    }
+
+    fun exportProvidersJson() {
+        viewModelScope.launch {
+            val json = repository.exportProvidersJson()
+            _events.emit(UiEvent.CopyText("providers.json", json))
+        }
+    }
+
+    fun saveAutoRotateOnFail(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.saveAutoRotateOnFail(enabled) }
+    }
+
+    fun saveRotationCooldownSeconds(seconds: Int) {
+        viewModelScope.launch { preferencesRepository.saveRotationCooldownSeconds(seconds) }
+    }
+
+    fun saveExternalApiEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.saveExternalApiEnabled(enabled) }
+    }
+
+    fun saveExternalApiAutoStart(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.saveExternalApiAutoStart(enabled) }
+    }
+
+    fun saveExternalApiKey(key: String) {
+        viewModelScope.launch {
+            preferencesRepository.saveExternalApiKey(key)
+            _events.emit(UiEvent.ShowMessage("API control key saved"))
+        }
+    }
+
+    fun generateExternalApiKey() {
+        val newKey = "kc_" + UUID.randomUUID().toString().replace("-", "").take(20)
+        viewModelScope.launch {
+            preferencesRepository.saveExternalApiKey(newKey)
+            _events.emit(UiEvent.CopyText("API Control Key", newKey))
+        }
+    }
+
+    fun setLocalApiServerEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.saveLocalApiServerEnabled(enabled)
+            val prefs = repository.preferencesFlow.first()
+            if (enabled) {
+                val res = localApiServer.start(prefs.localApiServerPort, prefs.localApiServerAllowLan)
+                res.fold(
+                    onSuccess = { boundPort ->
+                        _events.emit(UiEvent.ShowMessage("Local API running at http://127.0.0.1:$boundPort"))
+                    },
+                    onFailure = { ex ->
+                        _events.emit(UiEvent.ShowMessage("Could not start Local API: ${ex.message}"))
+                    }
+                )
+            } else {
+                localApiServer.stop()
+                _events.emit(UiEvent.ShowMessage("Local API server stopped"))
+            }
+        }
+    }
+
+    fun restartLocalApiServer(portInput: String, allowLan: Boolean) {
+        val port = portInput.trim().toIntOrNull()
+        if (port == null || port !in 1024..65535) {
+            viewModelScope.launch {
+                _events.emit(UiEvent.ShowMessage("Enter a valid port between 1024 and 65535."))
+            }
+            return
+        }
+        viewModelScope.launch {
+            preferencesRepository.saveLocalApiServerPort(port)
+            preferencesRepository.saveLocalApiServerAllowLan(allowLan)
+            preferencesRepository.saveLocalApiServerEnabled(true)
+            val res = localApiServer.start(port, allowLan)
+            res.fold(
+                onSuccess = { boundPort ->
+                    val scopeLabel = if (allowLan) "0.0.0.0" else "127.0.0.1"
+                    _events.emit(UiEvent.ShowMessage("Local API listening on $scopeLabel:$boundPort"))
+                },
+                onFailure = { ex ->
+                    _events.emit(UiEvent.ShowMessage("Bind error: ${ex.message}"))
+                }
+            )
+        }
+    }
+
+    fun setLocalApiAllowLan(allowLan: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.saveLocalApiServerAllowLan(allowLan)
+            val prefs = repository.preferencesFlow.first()
+            if (prefs.localApiServerEnabled) {
+                localApiServer.start(prefs.localApiServerPort, allowLan)
+            }
+        }
+    }
+
+    fun saveDefaultFormat(format: DownloadFormat) {
+        viewModelScope.launch {
+            preferencesRepository.saveDefaultFormat(format)
+            _fetchState.update { it.copy(options = it.options.copy(format = format)) }
+        }
+    }
+
+    fun saveDefaultQuality(quality: VideoQuality) {
+        viewModelScope.launch {
+            preferencesRepository.saveDefaultQuality(quality)
+            _fetchState.update { it.copy(options = it.options.copy(quality = quality)) }
+        }
+    }
+
+    fun saveDefaultSubtitles(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.saveDefaultSubtitles(enabled) }
+    }
+
+    fun saveDefaultEmbedThumbnail(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.saveDefaultEmbedThumbnail(enabled) }
+    }
+
+    fun saveDefaultNumberPlaylist(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.saveDefaultNumberPlaylist(enabled) }
+    }
+
+    fun saveAutoInspectOnShare(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.saveAutoInspectOnShare(enabled) }
+    }
+
+    fun saveThemeMode(mode: ThemeMode) {
+        viewModelScope.launch { preferencesRepository.saveThemeMode(mode) }
+    }
+
+    companion object {
+        fun factory(
+            repository: DownloadRepository,
+            preferencesRepository: PreferencesRepository,
+            localApiServer: LocalApiServer
+        ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                return ClipFetchViewModel(repository, preferencesRepository, localApiServer) as T
+            }
+        }
+    }
+}
+
+fun DownloadItemEntity.statusEnum(): DownloadStatus =
+    DownloadStatus.entries.firstOrNull { it.name == status } ?: DownloadStatus.QUEUED_CLI
+
+fun DownloadItemEntity.linkTypeEnum(): LinkType =
+    LinkType.entries.firstOrNull { it.name == linkType } ?: LinkType.UNKNOWN
+
+fun DownloadItemEntity.formatEnum(): DownloadFormat =
+    DownloadFormat.entries.firstOrNull { it.name == format } ?: DownloadFormat.MP4
+
+fun DownloadItemEntity.qualityEnum(): VideoQuality =
+    VideoQuality.entries.firstOrNull { it.name == quality } ?: VideoQuality.BEST

@@ -1,0 +1,338 @@
+package com.example.data.remote
+
+import com.example.data.local.CustomProviderEntity
+import com.example.data.model.ProviderAuthType
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+
+data class ProviderCallResult(
+    val provider: String,
+    val fileUrl: String,
+    val title: String,
+    val ext: String,
+    val audioUrl: String? = null,
+    val thumbnail: String? = null
+)
+
+class CustomProviderEngine(
+    private val okHttpClient: OkHttpClient
+) {
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val placeholderRegex = Regex("""\{(\w+)\}""")
+
+    private val fallbackFilePaths = listOf(
+        "url",
+        "video_url",
+        "data.url",
+        "data.video_url",
+        "link",
+        "download_url"
+    )
+
+    fun parseMatchPatterns(patternsJson: String): List<String> {
+        return runCatching {
+            val arr = JSONArray(patternsJson.ifBlank { "[]" })
+            (0 until arr.length()).mapNotNull { idx ->
+                arr.optString(idx).takeIf { it.isNotBlank() }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun matchingProviders(
+        url: String,
+        providers: List<CustomProviderEntity>
+    ): List<CustomProviderEntity> {
+        return providers
+            .filter { it.enabled }
+            .filter { provider ->
+                val patterns = parseMatchPatterns(provider.matchPatternsJson)
+                patterns.isEmpty() || patterns.any { pat ->
+                    runCatching { Regex(pat).containsMatchIn(url) }.getOrDefault(false)
+                }
+            }
+            .sortedBy { it.priority }
+    }
+
+    /**
+     * Orders matching providers for resilient auto-rotation:
+     * 1. Healthy providers (not currently in cooldown) come before cooling-down providers.
+     * 2. Within each group, sorted by priority ASC, then fewest consecutive failures ASC.
+     * If all matching providers are cooling down, still returns them as a last resort so
+     * a user is never permanently stuck.
+     */
+    fun orderProvidersForRotation(
+        url: String,
+        providers: List<CustomProviderEntity>,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<CustomProviderEntity> {
+        val matched = matchingProviders(url, providers)
+        val healthy = matched
+            .filter { it.cooldownUntil <= nowMs }
+            .sortedWith(compareBy<CustomProviderEntity> { it.priority }.thenBy { it.consecutiveFailures })
+        val cooling = matched
+            .filter { it.cooldownUntil > nowMs }
+            .sortedWith(compareBy<CustomProviderEntity> { it.cooldownUntil }.thenBy { it.priority })
+        return healthy + cooling
+    }
+
+    suspend fun callProvider(
+        entry: CustomProviderEntity,
+        url: String
+    ): Result<ProviderCallResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val method = entry.method.uppercase().ifBlank { "GET" }
+            val key = entry.apiKey
+            val ctx = mapOf(
+                "url" to url,
+                "url_encoded" to URLEncoder.encode(url, StandardCharsets.UTF_8.name()),
+                "key" to key
+            )
+
+            val renderedUrl = renderTemplate(entry.requestUrl.trim(), ctx)
+            val baseHttpUrl = renderedUrl.toHttpUrlOrNull()
+                ?: throw IOException("${entry.name}: invalid request URL")
+
+            val params = parseStringMap(entry.paramsJson).toMutableMap()
+            val headers = parseStringMap(entry.headersJson).toMutableMap()
+            val bodyObj = runCatching {
+                JSONObject(entry.bodyJson.ifBlank { "{}" })
+            }.getOrElse { JSONObject() }
+
+            val authType = ProviderAuthType.fromApi(entry.authType)
+            val authName = entry.authName.trim()
+            if (authName.isNotEmpty() && key.isNotEmpty()) {
+                when (authType) {
+                    ProviderAuthType.QUERY -> params[authName] = key
+                    ProviderAuthType.HEADER -> headers[authName] = key
+                    ProviderAuthType.BODY -> bodyObj.put(authName, key)
+                    ProviderAuthType.NONE -> Unit
+                }
+            }
+
+            val urlBuilder = baseHttpUrl.newBuilder()
+            params.forEach { (k, v) ->
+                urlBuilder.addQueryParameter(k, renderTemplate(v, ctx))
+            }
+
+            val reqBuilder = Request.Builder().url(urlBuilder.build())
+            headers.forEach { (k, v) ->
+                reqBuilder.header(k, renderTemplate(v, ctx))
+            }
+            if (!headers.keys.any { it.equals("User-Agent", ignoreCase = true) }) {
+                reqBuilder.header("User-Agent", "KeyCut/1.0")
+            }
+
+            when (method) {
+                "GET" -> reqBuilder.get()
+                "POST" -> {
+                    val renderedBody = renderJsonObject(bodyObj, ctx)
+                    reqBuilder.post(renderedBody.toString().toRequestBody(jsonMediaType))
+                }
+                else -> throw IOException("${entry.name}: unsupported method $method")
+            }
+
+            okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
+                val rawBody = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IOException("${entry.name} HTTP ${response.code}: ${rawBody.take(180)}")
+                }
+                val json = runCatching { parseAnyJson(rawBody) }.getOrNull()
+                    ?: throw IOException("${entry.name} returned non-JSON: ${rawBody.take(160)}")
+
+                var fileUrl = entry.extractFileUrl
+                    .takeIf { it.isNotBlank() }
+                    ?.let { dig(json, it)?.toString()?.takeIf { s -> s.isNotBlank() } }
+
+                if (fileUrl.isNullOrBlank()) {
+                    for (candidate in fallbackFilePaths) {
+                        val hit = dig(json, candidate)?.toString()?.takeIf { it.isNotBlank() }
+                        if (!hit.isNullOrBlank()) {
+                            fileUrl = hit
+                            break
+                        }
+                    }
+                }
+
+                if (fileUrl.isNullOrBlank()) {
+                    val keys = if (json is JSONObject) json.keys().asSequence().take(8).joinToString() else "array"
+                    throw IOException("${entry.name} could not extract file_url (keys: $keys)")
+                }
+
+                val audioUrl = entry.extractAudioUrl
+                    .takeIf { it.isNotBlank() }
+                    ?.let { dig(json, it)?.toString()?.takeIf { s -> s.isNotBlank() } }
+                val title = entry.extractTitle
+                    .takeIf { it.isNotBlank() }
+                    ?.let { dig(json, it)?.toString()?.takeIf { s -> s.isNotBlank() } }
+                    ?: "download"
+                val thumb = entry.extractThumbnail
+                    .takeIf { it.isNotBlank() }
+                    ?.let { dig(json, it)?.toString()?.takeIf { s -> s.isNotBlank() } }
+                val ext = entry.extractExt
+                    .takeIf { it.isNotBlank() }
+                    ?.let { dig(json, it)?.toString()?.trimStart('.')?.takeIf { s -> s.isNotBlank() } }
+                    ?: "mp4"
+
+                ProviderCallResult(
+                    provider = entry.name,
+                    fileUrl = fileUrl,
+                    title = title.take(120),
+                    ext = ext,
+                    audioUrl = audioUrl,
+                    thumbnail = thumb
+                )
+            }
+        }
+    }
+
+    fun dig(root: Any?, path: String): Any? {
+        if (path.isBlank()) return null
+        var cur: Any? = root
+        for (part in path.split(".")) {
+            if (cur == null || cur === JSONObject.NULL) return null
+            cur = when (cur) {
+                is JSONArray -> {
+                    val idx = part.toIntOrNull() ?: return null
+                    if (idx in 0 until cur.length()) cur.opt(idx) else null
+                }
+                is JSONObject -> if (cur.has(part)) cur.opt(part) else null
+                else -> return null
+            }
+        }
+        return if (cur === JSONObject.NULL) null else cur
+    }
+
+    fun renderTemplate(template: String, ctx: Map<String, String>): String {
+        return placeholderRegex.replace(template) { m ->
+            ctx[m.groupValues[1]].orEmpty()
+        }
+    }
+
+    fun parseProvidersJson(rawJson: String): Result<List<CustomProviderEntity>> = runCatching {
+        val trimmed = rawJson.trim()
+        val array = when {
+            trimmed.startsWith("[") -> JSONArray(trimmed)
+            trimmed.startsWith("{") -> {
+                val obj = JSONObject(trimmed)
+                if (obj.has("providers")) obj.getJSONArray("providers")
+                else JSONArray().put(obj)
+            }
+            else -> throw IllegalArgumentException("Expected a JSON object or array matching providers.json")
+        }
+
+        val parsed = mutableListOf<CustomProviderEntity>()
+        for (i in 0 until array.length()) {
+            val item = array.getJSONObject(i)
+            val name = item.optString("name").trim()
+            val req = item.optJSONObject("request")
+                ?: throw IllegalArgumentException("Provider #$i is missing 'request' block")
+            val reqUrl = req.optString("url").trim()
+            if (name.isBlank() || reqUrl.isBlank()) {
+                throw IllegalArgumentException("Provider #$i requires both 'name' and 'request.url'")
+            }
+            val auth = item.optJSONObject("auth")
+            val extract = item.optJSONObject("extract")
+            parsed.add(
+                CustomProviderEntity(
+                    name = name,
+                    enabled = item.optBoolean("enabled", true),
+                    priority = item.optInt("priority", 50),
+                    matchPatternsJson = item.optJSONArray("match")?.toString() ?: "[]",
+                    apiKey = item.optString("key", ""),
+                    keyEnv = item.optString("key_env", ""),
+                    authType = auth?.optString("type", "none").orEmpty().ifBlank { "none" },
+                    authName = auth?.optString("name", "").orEmpty(),
+                    method = req.optString("method", "GET").uppercase(),
+                    requestUrl = reqUrl,
+                    paramsJson = req.optJSONObject("params")?.toString() ?: "{}",
+                    headersJson = req.optJSONObject("headers")?.toString() ?: "{}",
+                    bodyJson = req.optJSONObject("body")?.toString() ?: "{}",
+                    extractFileUrl = extract?.optString("file_url", "").orEmpty(),
+                    extractAudioUrl = extract?.optString("audio_url", "").orEmpty(),
+                    extractTitle = extract?.optString("title", "").orEmpty(),
+                    extractThumbnail = extract?.optString("thumbnail", "").orEmpty(),
+                    extractExt = extract?.optString("ext", "").orEmpty()
+                )
+            )
+        }
+        parsed
+    }
+
+    fun exportProvidersJson(providers: List<CustomProviderEntity>): String {
+        val arr = JSONArray()
+        providers.forEach { p ->
+            val obj = JSONObject().apply {
+                put("name", p.name)
+                put("enabled", p.enabled)
+                put("priority", p.priority)
+                put("match", JSONArray(p.matchPatternsJson.ifBlank { "[]" }))
+                if (p.keyEnv.isNotBlank()) put("key_env", p.keyEnv)
+                if (p.apiKey.isNotBlank()) put("key", p.apiKey)
+                if (p.authType != "none" && p.authName.isNotBlank()) {
+                    put("auth", JSONObject().apply {
+                        put("type", p.authType)
+                        put("name", p.authName)
+                    })
+                }
+                put("request", JSONObject().apply {
+                    put("method", p.method)
+                    put("url", p.requestUrl)
+                    put("params", runCatching { JSONObject(p.paramsJson.ifBlank { "{}" }) }.getOrElse { JSONObject() })
+                    put("headers", runCatching { JSONObject(p.headersJson.ifBlank { "{}" }) }.getOrElse { JSONObject() })
+                    put("body", runCatching { JSONObject(p.bodyJson.ifBlank { "{}" }) }.getOrElse { JSONObject() })
+                })
+                put("extract", JSONObject().apply {
+                    if (p.extractFileUrl.isNotBlank()) put("file_url", p.extractFileUrl)
+                    if (p.extractAudioUrl.isNotBlank()) put("audio_url", p.extractAudioUrl)
+                    if (p.extractTitle.isNotBlank()) put("title", p.extractTitle)
+                    if (p.extractThumbnail.isNotBlank()) put("thumbnail", p.extractThumbnail)
+                    if (p.extractExt.isNotBlank()) put("ext", p.extractExt)
+                })
+            }
+            arr.put(obj)
+        }
+        return JSONObject().put("providers", arr).toString(2)
+    }
+
+    private fun parseStringMap(rawJson: String): Map<String, String> {
+        return runCatching {
+            val obj = JSONObject(rawJson.ifBlank { "{}" })
+            val map = linkedMapOf<String, String>()
+            obj.keys().forEach { key ->
+                map[key] = obj.opt(key)?.toString().orEmpty()
+            }
+            map
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun renderJsonObject(obj: JSONObject, ctx: Map<String, String>): JSONObject {
+        val out = JSONObject()
+        obj.keys().forEach { key ->
+            val value = obj.opt(key)
+            out.put(
+                key,
+                when (value) {
+                    is String -> renderTemplate(value, ctx)
+                    is JSONObject -> renderJsonObject(value, ctx)
+                    else -> value
+                }
+            )
+        }
+        return out
+    }
+
+    private fun parseAnyJson(raw: String): Any {
+        val trimmed = raw.trim()
+        return if (trimmed.startsWith("[")) JSONArray(trimmed) else JSONObject(trimmed)
+    }
+}

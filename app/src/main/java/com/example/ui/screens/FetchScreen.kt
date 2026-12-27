@@ -1,0 +1,1283 @@
+package com.example.ui.screens
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.Api
+import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Verified
+import androidx.compose.material.icons.rounded.VideoFile
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.data.local.CustomProviderEntity
+import com.example.data.local.DownloadItemEntity
+import com.example.data.model.DownloadFormat
+import com.example.data.model.DownloadOptions
+import com.example.data.model.InspectedMedia
+import com.example.data.model.LinkType
+import com.example.data.model.LocalApiServerStatus
+import com.example.data.model.ServerHealth
+import com.example.data.model.ServerHealthState
+import com.example.data.model.VideoQuality
+import com.example.domain.UrlParserAndCommandBuilder
+import com.example.ui.FetchUiState
+import com.example.ui.InspectUiState
+import com.example.ui.components.AndroidIntentHelpers
+import com.example.ui.components.CodeSnippetBox
+import com.example.ui.components.DownloadStatusBadge
+import com.example.ui.components.LinkTypeBadge
+import com.example.ui.components.LocalBannerImage
+import com.example.ui.components.MediaThumbnail
+import com.example.ui.components.ServerStatusChip
+import com.example.ui.linkTypeEnum
+import com.example.ui.statusEnum
+import com.example.ui.theme.HeroDarkScrimEnd
+import com.example.ui.theme.HeroDarkScrimStart
+
+@Composable
+fun FetchScreen(
+    fetchState: FetchUiState,
+    localApiStatus: LocalApiServerStatus,
+    serverHealth: ServerHealth,
+    localProviders: List<CustomProviderEntity>,
+    recentItems: List<DownloadItemEntity>,
+    onUrlChanged: (String) -> Unit,
+    onClearUrl: () -> Unit,
+    onInspect: () -> Unit,
+    onFormatChanged: (DownloadFormat) -> Unit,
+    onQualityChanged: (VideoQuality) -> Unit,
+    onSelectedProviderChanged: (String?) -> Unit,
+    onSubtitlesChanged: (Boolean) -> Unit,
+    onEmbedThumbChanged: (Boolean) -> Unit,
+    onNumberPlaylistChanged: (Boolean) -> Unit,
+    onStartDirectDownload: () -> Unit,
+    onStartKeyCutDownload: () -> Unit,
+    onSaveAndCopyCommand: () -> Unit,
+    onCopyCommand: (String) -> Unit,
+    onBulkModeChanged: (Boolean) -> Unit,
+    onBulkInputChanged: (String) -> Unit,
+    onChannelTargetTabChanged: (String) -> Unit,
+    onMaxItemsChanged: (Int?) -> Unit,
+    onStartBulkDownload: () -> Unit,
+    onSaveBulkCli: () -> Unit,
+    onOpenServerTab: () -> Unit,
+    onOpenLibraryTab: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val clipboard = LocalClipboardManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val context = LocalContext.current
+
+    val availableProviders = remember(localProviders, serverHealth.remoteProviders) {
+        val localNames = localProviders.filter { it.enabled }.map { it.name }
+        val remoteNames = serverHealth.remoteProviders.filter { it.enabled }.map { it.name }
+        (localNames + remoteNames).distinct()
+    }
+
+    Box(
+        modifier = modifier.fillMaxSize(),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 720.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            item {
+                HeroStudioCard(
+                    localApiStatus = localApiStatus,
+                    serverHealth = serverHealth,
+                    localProviderCount = localProviders.count { it.enabled },
+                    onServerChipClick = onOpenServerTab
+                )
+            }
+
+            item {
+                LinkInputCard(
+                    fetchState = fetchState,
+                    onUrlChanged = onUrlChanged,
+                    onPasteClick = {
+                        val pasted = clipboard.getText()?.text.orEmpty()
+                        if (pasted.isNotBlank()) {
+                            onUrlChanged(pasted.trim())
+                            onInspect()
+                        }
+                    },
+                    onClearClick = onClearUrl,
+                    onInspectClick = {
+                        keyboard?.hide()
+                        onInspect()
+                    },
+                    onBulkModeChanged = onBulkModeChanged,
+                    onBulkInputChanged = onBulkInputChanged,
+                    onBulkPasteClick = {
+                        val pasted = clipboard.getText()?.text.orEmpty().trim()
+                        if (pasted.isNotBlank()) {
+                            val updated = if (fetchState.bulkInput.isBlank()) {
+                                pasted
+                            } else {
+                                "${fetchState.bulkInput.trimEnd()}\n$pasted"
+                            }
+                            onBulkInputChanged(updated)
+                        }
+                    },
+                    onChannelTargetTabChanged = onChannelTargetTabChanged,
+                    onFormatChanged = onFormatChanged,
+                    onQualityChanged = onQualityChanged,
+                    onMaxItemsChanged = onMaxItemsChanged,
+                    onStartBulkDownload = {
+                        keyboard?.hide()
+                        onStartBulkDownload()
+                    },
+                    onSaveBulkCli = {
+                        keyboard?.hide()
+                        onSaveBulkCli()
+                    }
+                )
+            }
+
+            item {
+                AnimatedVisibility(
+                    visible = !fetchState.bulkMode && fetchState.inspectState is InspectUiState.Error,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically()
+                ) {
+                    val errorMsg = (fetchState.inspectState as? InspectUiState.Error)?.message.orEmpty()
+                    Surface(
+                        color = MaterialTheme.colorScheme.error.copy(alpha = 0.1f),
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = errorMsg,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+            }
+
+            item {
+                AnimatedVisibility(
+                    visible = !fetchState.bulkMode && fetchState.inspectState is InspectUiState.Success,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically()
+                ) {
+                    val media = (fetchState.inspectState as? InspectUiState.Success)?.media
+                    if (media != null) {
+                        val hasEnabledLocalProvider = localProviders.any { it.enabled }
+                        InspectedMediaCard(
+                            media = media,
+                            options = fetchState.options,
+                            serverHealth = serverHealth,
+                            availableProviders = availableProviders,
+                            hasLocalProvider = hasEnabledLocalProvider,
+                            isSubmitting = fetchState.isSubmittingAction,
+                            onFormatChanged = onFormatChanged,
+                            onQualityChanged = onQualityChanged,
+                            onSelectedProviderChanged = onSelectedProviderChanged,
+                            onSubtitlesChanged = onSubtitlesChanged,
+                            onEmbedThumbChanged = onEmbedThumbChanged,
+                            onNumberPlaylistChanged = onNumberPlaylistChanged,
+                            onMaxItemsChanged = onMaxItemsChanged,
+                            onStartDirectDownload = onStartDirectDownload,
+                            onStartKeyCutDownload = onStartKeyCutDownload,
+                            onSaveAndCopyCommand = onSaveAndCopyCommand,
+                            onCopyCommand = onCopyCommand,
+                            onShareLink = {
+                                AndroidIntentHelpers.shareText(
+                                    context = context,
+                                    title = media.title,
+                                    text = media.canonicalUrl
+                                )
+                            },
+                            onOpenServerSetup = onOpenServerTab
+                        )
+                    }
+                }
+            }
+
+            if (recentItems.isNotEmpty()) {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Recent Activity",
+                            style = MaterialTheme.typography.titleLarge
+                        )
+                        TextButton(
+                            onClick = onOpenLibraryTab,
+                            modifier = Modifier.testTag("see_all_library_button")
+                        ) {
+                            Text("See all")
+                            Spacer(Modifier.width(4.dp))
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+
+                items(recentItems.take(3), key = { it.id }) { item ->
+                    RecentItemRow(item = item, onClick = onOpenLibraryTab)
+                }
+            } else {
+                item {
+                    QuickTipsCard(onOpenServerTab = onOpenServerTab)
+                }
+            }
+
+            item { Spacer(Modifier.height(16.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun HeroStudioCard(
+    localApiStatus: LocalApiServerStatus,
+    serverHealth: ServerHealth,
+    localProviderCount: Int,
+    onServerChipClick: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF14171D)),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(168.dp)
+        ) {
+            LocalBannerImage(
+                drawableRes = R.drawable.img_hero_studio,
+                contentDescription = stringResource(R.string.cd_hero_banner),
+                modifier = Modifier.fillMaxSize()
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.horizontalGradient(
+                            colorStops = arrayOf(
+                                0.0f to HeroDarkScrimStart,
+                                0.65f to Color(0xB813151A),
+                                1.0f to HeroDarkScrimEnd
+                            )
+                        )
+                    )
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "KeyCut",
+                        style = MaterialTheme.typography.displaySmall,
+                        color = Color.White
+                    )
+                    ServerStatusChip(
+                        health = serverHealth,
+                        onClick = onServerChipClick,
+                        modifier = Modifier.testTag("hero_server_status_chip")
+                    )
+                }
+                Column {
+                    Text(
+                        text = "Plug in custom HTTP providers, route by priority, or fall back to yt-dlp.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color(0xFFDDE2EC),
+                        modifier = Modifier.widthIn(max = 290.dp)
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = buildString {
+                            if (localApiStatus.running) {
+                                append("Local API ${localApiStatus.host}:${localApiStatus.port}")
+                            } else {
+                                append("Local API off")
+                            }
+                            append(" · $localProviderCount provider${if (localProviderCount == 1) "" else "s"}")
+                            serverHealth.providerCount?.let { append(" · $it remote") }
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF3CD8C8),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LinkInputCard(
+    fetchState: FetchUiState,
+    onUrlChanged: (String) -> Unit,
+    onPasteClick: () -> Unit,
+    onClearClick: () -> Unit,
+    onInspectClick: () -> Unit,
+    onBulkModeChanged: (Boolean) -> Unit,
+    onBulkInputChanged: (String) -> Unit,
+    onBulkPasteClick: () -> Unit,
+    onChannelTargetTabChanged: (String) -> Unit,
+    onFormatChanged: (DownloadFormat) -> Unit,
+    onQualityChanged: (VideoQuality) -> Unit,
+    onMaxItemsChanged: (Int?) -> Unit,
+    onStartBulkDownload: () -> Unit,
+    onSaveBulkCli: () -> Unit
+) {
+    val isLoading = fetchState.inspectState is InspectUiState.Loading
+    val detectedCount = fetchState.bulkUrlsDetected.size
+
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (fetchState.bulkMode) "Bulk Channel, Shorts & Batch" else "Paste Video or Channel Link",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.width(8.dp))
+                if (fetchState.bulkMode) {
+                    Surface(
+                        color = if (detectedCount > 0) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(999.dp)
+                    ) {
+                        Text(
+                            text = "$detectedCount link${if (detectedCount == 1) "" else "s"} detected",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (detectedCount > 0) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                } else {
+                    fetchState.detectedLinkType?.let { type ->
+                        LinkTypeBadge(linkType = type)
+                    }
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = !fetchState.bulkMode,
+                    onClick = { onBulkModeChanged(false) },
+                    label = { Text("Single") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Link,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    modifier = Modifier.testTag("mode_single_chip")
+                )
+                FilterChip(
+                    selected = fetchState.bulkMode,
+                    onClick = { onBulkModeChanged(true) },
+                    label = { Text("Bulk Batch") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.CloudUpload,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    modifier = Modifier.testTag("mode_bulk_chip")
+                )
+            }
+
+            if (!fetchState.bulkMode) {
+                OutlinedTextField(
+                    value = fetchState.urlInput,
+                    onValueChange = onUrlChanged,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("url_input"),
+                    placeholder = {
+                        Text(
+                            "YouTube, Channel, Shorts, TikTok, or .mp4",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Link,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    },
+                    trailingIcon = {
+                        if (fetchState.urlInput.isNotEmpty()) {
+                            IconButton(
+                                onClick = onClearClick,
+                                modifier = Modifier.testTag("clear_url_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Clear,
+                                    contentDescription = stringResource(R.string.cd_clear)
+                                )
+                            }
+                        } else {
+                            IconButton(
+                                onClick = onPasteClick,
+                                modifier = Modifier.testTag("paste_url_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentPaste,
+                                    contentDescription = stringResource(R.string.cd_paste)
+                                )
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Search
+                    ),
+                    keyboardActions = KeyboardActions(onSearch = { onInspectClick() })
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = onPasteClick,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .height(50.dp)
+                            .testTag("paste_action_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentPaste,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Paste")
+                    }
+
+                    Button(
+                        onClick = onInspectClick,
+                        enabled = !isLoading,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(50.dp)
+                            .testTag("inspect_link_button")
+                    ) {
+                        if (isLoading) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Inspecting...")
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Inspect Link")
+                        }
+                    }
+                }
+            } else {
+                OutlinedTextField(
+                    value = fetchState.bulkInput,
+                    onValueChange = onBulkInputChanged,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("bulk_url_input"),
+                    placeholder = {
+                        Text(
+                            "Paste one URL per line:\nhttps://www.youtube.com/@channel\nhttps://www.youtube.com/@channel/shorts\nhttps://youtu.be/VIDEO_ID"
+                        )
+                    },
+                    minLines = 4,
+                    maxLines = 8,
+                    shape = RoundedCornerShape(14.dp),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = onBulkPasteClick,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("bulk_paste_button")
+                    ) {
+                        Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Paste")
+                    }
+                    OutlinedButton(
+                        onClick = { onBulkInputChanged("") },
+                        enabled = fetchState.bulkInput.isNotEmpty(),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("bulk_clear_button")
+                    ) {
+                        Icon(Icons.Rounded.Clear, contentDescription = stringResource(R.string.cd_clear), modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Clear")
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Channel Target Tab", style = MaterialTheme.typography.labelLarge)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("videos" to "Videos", "shorts" to "Shorts", "all" to "All").forEach { (key, label) ->
+                            FilterChip(
+                                selected = fetchState.channelTargetTab == key,
+                                onClick = { onChannelTargetTabChanged(key) },
+                                label = { Text(label) },
+                                modifier = Modifier.testTag("channel_tab_$key")
+                            )
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Format & Quality", style = MaterialTheme.typography.labelLarge)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        DownloadFormat.entries.forEach { fmt ->
+                            FilterChip(
+                                selected = fetchState.options.format == fmt,
+                                onClick = { onFormatChanged(fmt) },
+                                label = { Text(fmt.label) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (fmt == DownloadFormat.MP4) Icons.Rounded.VideoFile else Icons.Rounded.AudioFile,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                modifier = Modifier.testTag("bulk_format_${fmt.extension}")
+                            )
+                        }
+                    }
+                    AnimatedVisibility(visible = fetchState.options.format == DownloadFormat.MP4) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            VideoQuality.entries.forEach { q ->
+                                FilterChip(
+                                    selected = fetchState.options.quality == q,
+                                    onClick = { onQualityChanged(q) },
+                                    label = { Text(q.label) },
+                                    modifier = Modifier.testTag("bulk_quality_${q.name.lowercase()}")
+                                )
+                            }
+                        }
+                    }
+                }
+
+                MaxItemsLimitRow(
+                    selectedMaxItems = fetchState.options.maxItems,
+                    onMaxItemsChanged = onMaxItemsChanged,
+                    tagPrefix = "bulk_max_items"
+                )
+
+                Button(
+                    onClick = onStartBulkDownload,
+                    enabled = detectedCount > 0 && !fetchState.isSubmittingAction,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("bulk_download_button")
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (detectedCount > 0) "Queue $detectedCount Download${if (detectedCount == 1) "" else "s"}"
+                        else "Queue Bulk Downloads"
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onSaveBulkCli,
+                    enabled = detectedCount > 0 && !fetchState.isSubmittingAction,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("bulk_save_cli_button")
+                ) {
+                    Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Save & Copy Bulk Script")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MaxItemsLimitRow(
+    selectedMaxItems: Int?,
+    onMaxItemsChanged: (Int?) -> Unit,
+    tagPrefix: String
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("Max Items per Channel / Playlist", style = MaterialTheme.typography.labelLarge)
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            val options = listOf(null to "All", 10 to "10", 25 to "25", 50 to "50", 100 to "100")
+            options.forEach { (value, label) ->
+                val tagSuffix = value?.toString() ?: "all"
+                FilterChip(
+                    selected = selectedMaxItems == value,
+                    onClick = { onMaxItemsChanged(value) },
+                    label = { Text(label) },
+                    modifier = Modifier.testTag("${tagPrefix}_$tagSuffix")
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun InspectedMediaCard(
+    media: InspectedMedia,
+    options: DownloadOptions,
+    serverHealth: ServerHealth,
+    availableProviders: List<String>,
+    hasLocalProvider: Boolean,
+    isSubmitting: Boolean,
+    onFormatChanged: (DownloadFormat) -> Unit,
+    onQualityChanged: (VideoQuality) -> Unit,
+    onSelectedProviderChanged: (String?) -> Unit,
+    onSubtitlesChanged: (Boolean) -> Unit,
+    onEmbedThumbChanged: (Boolean) -> Unit,
+    onNumberPlaylistChanged: (Boolean) -> Unit,
+    onMaxItemsChanged: (Int?) -> Unit,
+    onStartDirectDownload: () -> Unit,
+    onStartKeyCutDownload: () -> Unit,
+    onSaveAndCopyCommand: () -> Unit,
+    onCopyCommand: (String) -> Unit,
+    onShareLink: () -> Unit,
+    onOpenServerSetup: () -> Unit
+) {
+    var showCommand by remember(media.canonicalUrl) { mutableStateOf(media.linkType.isSocialVideo) }
+    val keycutCommand = remember(media.canonicalUrl, options) {
+        UrlParserAndCommandBuilder.buildKeyCutCliCommand(media.canonicalUrl, options)
+    }
+    val canRunRoutedDownload = hasLocalProvider || serverHealth.state == ServerHealthState.CONNECTED
+
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+            ) {
+                MediaThumbnail(
+                    thumbnailUrl = media.thumbnailUrl,
+                    linkType = media.linkType,
+                    modifier = Modifier.fillMaxSize()
+                )
+                LinkTypeBadge(
+                    linkType = media.linkType,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(10.dp)
+                )
+                if (media.metadataLoadedFromNetwork) {
+                    Surface(
+                        color = Color(0xD90F1115),
+                        contentColor = Color(0xFF3CD8C8),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Verified,
+                                contentDescription = null,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (media.linkType.isYouTube) "oEmbed Live" else "Header Verified",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = media.title,
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = media.author,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (media.contentLengthBytes > 0L) {
+                        Text(
+                            text = "· ${UrlParserAndCommandBuilder.formatBytes(media.contentLengthBytes)}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.secondary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            // Format selection
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Format & Quality", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DownloadFormat.entries.forEach { fmt ->
+                        FilterChip(
+                            selected = options.format == fmt,
+                            onClick = { onFormatChanged(fmt) },
+                            label = { Text(fmt.label) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (fmt == DownloadFormat.MP4) Icons.Rounded.VideoFile else Icons.Rounded.AudioFile,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            modifier = Modifier.testTag("format_chip_${fmt.extension}")
+                        )
+                    }
+                }
+
+                AnimatedVisibility(visible = options.format == DownloadFormat.MP4) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        VideoQuality.entries.forEach { q ->
+                            FilterChip(
+                                selected = options.quality == q,
+                                onClick = { onQualityChanged(q) },
+                                label = { Text(q.label) },
+                                modifier = Modifier.testTag("quality_chip_${q.name.lowercase()}")
+                            )
+                        }
+                    }
+                }
+
+                if (media.linkType.isBulkTarget) {
+                    Spacer(Modifier.height(4.dp))
+                    MaxItemsLimitRow(
+                        selectedMaxItems = options.maxItems,
+                        onMaxItemsChanged = onMaxItemsChanged,
+                        tagPrefix = "single_max_items"
+                    )
+                }
+            }
+
+            // KeyCut Provider Routing selector
+            if (!media.linkType.isDirectMedia) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Provider Routing", style = MaterialTheme.typography.labelLarge)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = options.selectedProvider == null,
+                            onClick = { onSelectedProviderChanged(null) },
+                            label = { Text("Auto (Priority)") },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            modifier = Modifier.testTag("provider_chip_auto")
+                        )
+                        availableProviders.forEach { name ->
+                            FilterChip(
+                                selected = options.selectedProvider == name,
+                                onClick = { onSelectedProviderChanged(name) },
+                                label = { Text(name) },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Api, contentDescription = null, modifier = Modifier.size(16.dp))
+                                },
+                                modifier = Modifier.testTag("provider_chip_$name")
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (media.linkType == LinkType.YOUTUBE_PLAYLIST || media.linkType.isYouTube) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
+                        OptionToggleRow(
+                            label = "Include subtitles (.srt)",
+                            checked = options.includeSubtitles,
+                            onCheckedChange = onSubtitlesChanged,
+                            tag = "toggle_subtitles"
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        OptionToggleRow(
+                            label = "Embed thumbnail & metadata",
+                            checked = options.embedThumbnail,
+                            onCheckedChange = onEmbedThumbChanged,
+                            tag = "toggle_thumbnail"
+                        )
+                        if (media.linkType == LinkType.YOUTUBE_PLAYLIST) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            OptionToggleRow(
+                                label = "Number playlist files (01, 02...)",
+                                checked = options.numberPlaylist,
+                                onCheckedChange = onNumberPlaylistChanged,
+                                tag = "toggle_number_playlist"
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Action Buttons
+            if (media.linkType.isDirectMedia) {
+                Button(
+                    onClick = onStartDirectDownload,
+                    enabled = !isSubmitting,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("download_direct_button")
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Download to Device")
+                }
+            } else {
+                if (canRunRoutedDownload) {
+                    val label = options.selectedProvider?.let { "Download via $it" }
+                        ?: if (serverHealth.state == ServerHealthState.CONNECTED) "Download via KeyCut" else "Download via Provider"
+                    Button(
+                        onClick = onStartKeyCutDownload,
+                        enabled = !isSubmitting,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .testTag("send_to_server_button")
+                    ) {
+                        Icon(Icons.Rounded.CloudUpload, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(label)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (canRunRoutedDownload) {
+                        FilledTonalButton(
+                            onClick = onSaveAndCopyCommand,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("save_copy_cli_button")
+                        ) {
+                            Icon(Icons.Rounded.BookmarkAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Queue CLI", maxLines = 1)
+                        }
+                    } else {
+                        Button(
+                            onClick = onSaveAndCopyCommand,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(50.dp)
+                                .testTag("save_copy_cli_button")
+                        ) {
+                            Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Save & Copy KeyCut Cmd", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = onShareLink,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .height(50.dp)
+                            .testTag("share_media_link_button")
+                    ) {
+                        Icon(Icons.Rounded.Share, contentDescription = stringResource(R.string.cd_share), modifier = Modifier.size(18.dp))
+                    }
+                }
+
+                if (!canRunRoutedDownload) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onOpenServerSetup)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Add a custom HTTP API provider or connect your keycut.py server in the Server tab. Tap to configure.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { showCommand = !showCommand }
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.Terminal,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Generated keycut.py command",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                    Text(
+                        text = if (showCommand) "Hide" else "Show",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                AnimatedVisibility(visible = showCommand) {
+                    CodeSnippetBox(
+                        label = "keycut command",
+                        code = keycutCommand,
+                        onCopy = { onCopyCommand(keycutCommand) },
+                        copyTag = "copy_generated_command_button"
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OptionToggleRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    tag: String
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(text = label, style = MaterialTheme.typography.bodyMedium)
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.testTag(tag)
+        )
+    }
+}
+
+@Composable
+private fun RecentItemRow(item: DownloadItemEntity, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            MediaThumbnail(
+                thumbnailUrl = item.thumbnailUrl,
+                linkType = item.linkTypeEnum(),
+                modifier = Modifier.size(width = 72.dp, height = 50.dp)
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = item.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    DownloadStatusBadge(status = item.statusEnum())
+                    Text(
+                        text = item.providerUsed ?: item.author,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickTipsCard(onOpenServerTab: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("KeyCut Routing Priority", style = MaterialTheme.typography.titleMedium)
+            TipRow(
+                icon = Icons.Rounded.Api,
+                title = "1. Custom HTTP Providers",
+                body = "Add any API via JSON or form — matched by URL regex and tried in priority order directly on-device."
+            )
+            TipRow(
+                icon = Icons.Rounded.CloudUpload,
+                title = "2. keycut.py API Fallback",
+                body = "If no local provider handles the link, KeyCut falls back to your server's providers and yt-dlp."
+            )
+            TipRow(
+                icon = Icons.Rounded.Download,
+                title = "3. Direct Media & CLI",
+                body = "Direct .mp4/.mp3 URLs stream right to Downloads/ClipFetch, and CLI commands are always ready to copy."
+            )
+            TextButton(
+                onClick = onOpenServerTab,
+                modifier = Modifier.testTag("open_bridge_guide_button")
+            ) {
+                Text("Configure Providers & KeyCut Server")
+                Spacer(Modifier.width(4.dp))
+                Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = null, modifier = Modifier.size(16.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun TipRow(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, body: String) {
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
+        Surface(
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.size(36.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(body, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "ClipFetch",
+  "description": "Smart video link inspector, direct media downloader, and companion app for pH-7/Download-Simply-Videos-From-YouTube.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
