@@ -158,11 +158,13 @@ class DownloadEngine(
                     }
                 }
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mediaStoreUri != null) {
-                    val completeValues = ContentValues().apply {
-                        put(MediaStore.Downloads.IS_PENDING, 0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    mediaStoreUri?.let { pendingUri ->
+                        val completeValues = ContentValues().apply {
+                            put(MediaStore.Downloads.IS_PENDING, 0)
+                        }
+                        context.contentResolver.update(pendingUri, completeValues, null, null)
                     }
-                    context.contentResolver.update(mediaStoreUri!!, completeValues, null, null)
                 }
 
                 val finalTotal = if (totalBytes > 0L) totalBytes else downloadedBytes

@@ -277,4 +277,13 @@ class ExampleRobolectricTest {
             repo.updateProviderApiKey(fastSaver.id, "")
         }
     }
+
+    @Test
+    fun `main activity launches without crashing`() {
+        val controller = org.robolectric.Robolectric.buildActivity(MainActivity::class.java)
+        controller.setup()
+        val activity = controller.get()
+        assertTrue("Expected MainActivity to be created", !activity.isFinishing)
+        controller.pause().stop().destroy()
+    }
 }

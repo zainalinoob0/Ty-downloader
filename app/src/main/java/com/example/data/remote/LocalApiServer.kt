@@ -9,6 +9,8 @@ import com.example.data.model.DownloadStatus
 import com.example.data.model.LocalApiServerStatus
 import com.example.data.model.VideoQuality
 import com.example.domain.UrlParserAndCommandBuilder
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -46,7 +48,10 @@ import java.util.concurrent.atomic.AtomicInteger
 class LocalApiServer(
     private val repository: DownloadRepository
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        _status.update { it.copy(lastError = throwable.message ?: "Server coroutine error") }
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
     private val requestCounter = AtomicInteger(0)
@@ -116,33 +121,43 @@ class LocalApiServer(
     }
 
     private suspend fun handleClient(socket: Socket) {
-        socket.use { client ->
-            client.soTimeout = 15_000
-            val input = BufferedInputStream(client.getInputStream())
-            val output = BufferedOutputStream(client.getOutputStream())
-            val req = readHttpRequest(input) ?: return
+        try {
+            socket.use { client ->
+                client.soTimeout = 15_000
+                val input = BufferedInputStream(client.getInputStream())
+                val output = BufferedOutputStream(client.getOutputStream())
+                val req = readHttpRequest(input) ?: return
 
-            if (req.method == "OPTIONS") {
-                writeEmpty(output, 204, "No Content")
-                recordRequest(req.method, req.path, 204)
-                return
-            }
+                if (req.method == "OPTIONS") {
+                    writeEmpty(output, 204, "No Content")
+                    recordRequest(req.method, req.path, 204)
+                    return
+                }
 
-            val prefs = repository.preferencesFlow.first()
-            val responseCode = try {
-                routeRequest(req, prefs, output)
-            } catch (ex: Exception) {
-                writeJson(
-                    output = output,
-                    status = 500,
-                    reason = "Internal Server Error",
-                    json = JSONObject()
-                        .put("ok", false)
-                        .put("error", ex.message ?: "Unexpected server error")
-                )
-                500
+                val prefs = repository.preferencesFlow.first()
+                val responseCode = try {
+                    routeRequest(req, prefs, output)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (ex: Exception) {
+                    runCatching {
+                        writeJson(
+                            output = output,
+                            status = 500,
+                            reason = "Internal Server Error",
+                            json = JSONObject()
+                                .put("ok", false)
+                                .put("error", ex.message ?: "Unexpected server error")
+                        )
+                    }
+                    500
+                }
+                recordRequest(req.method, req.path, responseCode)
             }
-            recordRequest(req.method, req.path, responseCode)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            // Client disconnected, timed out, or closed stream early.
         }
     }
 

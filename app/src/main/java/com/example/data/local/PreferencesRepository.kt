@@ -2,9 +2,11 @@ package com.example.data.local
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -13,10 +15,13 @@ import com.example.data.model.DownloadFormat
 import com.example.data.model.ThemeMode
 import com.example.data.model.VideoQuality
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import java.io.IOException
 
 private val Context.clipFetchDataStore: DataStore<Preferences> by preferencesDataStore(
-    name = "clipfetch_prefs"
+    name = "clipfetch_prefs",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
 )
 
 class PreferencesRepository(private val context: Context) {
@@ -42,7 +47,11 @@ class PreferencesRepository(private val context: Context) {
         val THEME_MODE = stringPreferencesKey("theme_mode")
     }
 
-    val preferencesFlow: Flow<AppPreferences> = context.clipFetchDataStore.data.map { prefs ->
+    val preferencesFlow: Flow<AppPreferences> = context.clipFetchDataStore.data
+        .catch { ex ->
+            if (ex is IOException) emit(emptyPreferences()) else throw ex
+        }
+        .map { prefs ->
         AppPreferences(
             companionServerUrl = prefs[Keys.SERVER_URL].orEmpty(),
             apiToken = prefs[Keys.API_TOKEN].orEmpty(),

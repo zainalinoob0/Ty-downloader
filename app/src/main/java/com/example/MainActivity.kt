@@ -133,19 +133,21 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        when (intent?.action) {
-            Intent.ACTION_SEND -> {
-                if (intent.type == "text/plain") {
-                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
-                    if (!sharedText.isNullOrBlank()) {
-                        viewModel.handleIncomingSharedText(sharedText)
+        runCatching {
+            when (intent?.action) {
+                Intent.ACTION_SEND -> {
+                    if (intent.type == "text/plain") {
+                        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                        if (!sharedText.isNullOrBlank()) {
+                            viewModel.handleIncomingSharedText(sharedText)
+                        }
                     }
                 }
-            }
-            Intent.ACTION_VIEW -> {
-                val data = intent.data
-                if (data != null && data.scheme == "clipfetch") {
-                    viewModel.handleDeepLink(data)
+                Intent.ACTION_VIEW -> {
+                    val data = intent.data
+                    if (data != null && data.scheme == "clipfetch") {
+                        viewModel.handleDeepLink(data)
+                    }
                 }
             }
         }
@@ -197,9 +199,11 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
             when (event) {
                 is UiEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
                 is UiEvent.CopyText -> {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText(event.label, event.text))
-                    snackbarHostState.showSnackbar("${event.label} copied to clipboard")
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText(event.label, event.text))
+                        snackbarHostState.showSnackbar("${event.label} copied to clipboard")
+                    }
                 }
                 is UiEvent.SwitchToLibrary -> navigateTo(ClipFetchRoutes.LIBRARY)
                 is UiEvent.SwitchToFetch -> navigateTo(ClipFetchRoutes.FETCH)

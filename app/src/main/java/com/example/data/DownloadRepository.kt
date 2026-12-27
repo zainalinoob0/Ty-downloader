@@ -23,6 +23,7 @@ import com.example.data.remote.MediaInspector
 import com.example.data.remote.ProviderCheckResult
 import com.example.domain.UrlParserAndCommandBuilder
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -43,7 +44,10 @@ class DownloadRepository(
     private val downloadEngine: DownloadEngine,
     private val folderScanner: DownloadedFolderScanner
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        android.util.Log.e("DownloadRepository", "Background transfer error", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private val runningJobs = ConcurrentHashMap<Long, Job>()
 
     val itemsFlow: Flow<List<DownloadItemEntity>> = dao.observeAll()

@@ -22,6 +22,7 @@ import com.example.data.model.ThemeMode
 import com.example.data.model.VideoQuality
 import com.example.data.remote.LocalApiServer
 import com.example.domain.UrlParserAndCommandBuilder
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -29,10 +30,12 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 enum class LibraryFilter(val label: String) {
@@ -77,23 +80,29 @@ class ClipFetchViewModel(
 
     val localApiStatus: StateFlow<LocalApiServerStatus> = localApiServer.status
 
-    val preferences: StateFlow<AppPreferences> = repository.preferencesFlow.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = AppPreferences()
-    )
+    val preferences: StateFlow<AppPreferences> = repository.preferencesFlow
+        .catch { emit(AppPreferences()) }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = AppPreferences()
+        )
 
-    val libraryItems: StateFlow<List<DownloadItemEntity>> = repository.itemsFlow.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = emptyList()
-    )
+    val libraryItems: StateFlow<List<DownloadItemEntity>> = repository.itemsFlow
+        .catch { emit(emptyList()) }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = emptyList()
+        )
 
-    val customProviders: StateFlow<List<CustomProviderEntity>> = repository.customProvidersFlow.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = emptyList()
-    )
+    val customProviders: StateFlow<List<CustomProviderEntity>> = repository.customProvidersFlow
+        .catch { emit(emptyList()) }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = emptyList()
+        )
 
     val folderDisplayPath: String = repository.folderDisplayPath
 
@@ -129,7 +138,7 @@ class ClipFetchViewModel(
 
     init {
         viewModelScope.launch {
-            val initial = repository.preferencesFlow.first()
+            val initial = runCatching { repository.preferencesFlow.first() }.getOrDefault(AppPreferences())
             _fetchState.update { state ->
                 state.copy(
                     options = DownloadOptions(
@@ -837,7 +846,9 @@ class ClipFetchViewModel(
             preferencesRepository.saveLocalApiServerEnabled(enabled)
             val prefs = repository.preferencesFlow.first()
             if (enabled) {
-                val res = localApiServer.start(prefs.localApiServerPort, prefs.localApiServerAllowLan)
+                val res = withContext(Dispatchers.IO) {
+                    localApiServer.start(prefs.localApiServerPort, prefs.localApiServerAllowLan)
+                }
                 res.fold(
                     onSuccess = { boundPort ->
                         _events.emit(UiEvent.ShowMessage("Local API running at http://127.0.0.1:$boundPort"))
@@ -847,7 +858,9 @@ class ClipFetchViewModel(
                     }
                 )
             } else {
-                localApiServer.stop()
+                withContext(Dispatchers.IO) {
+                    localApiServer.stop()
+                }
                 _events.emit(UiEvent.ShowMessage("Local API server stopped"))
             }
         }
@@ -865,7 +878,9 @@ class ClipFetchViewModel(
             preferencesRepository.saveLocalApiServerPort(port)
             preferencesRepository.saveLocalApiServerAllowLan(allowLan)
             preferencesRepository.saveLocalApiServerEnabled(true)
-            val res = localApiServer.start(port, allowLan)
+            val res = withContext(Dispatchers.IO) {
+                localApiServer.start(port, allowLan)
+            }
             res.fold(
                 onSuccess = { boundPort ->
                     val scopeLabel = if (allowLan) "0.0.0.0" else "127.0.0.1"
@@ -883,7 +898,9 @@ class ClipFetchViewModel(
             preferencesRepository.saveLocalApiServerAllowLan(allowLan)
             val prefs = repository.preferencesFlow.first()
             if (prefs.localApiServerEnabled) {
-                localApiServer.start(prefs.localApiServerPort, allowLan)
+                withContext(Dispatchers.IO) {
+                    localApiServer.start(prefs.localApiServerPort, allowLan)
+                }
             }
         }
     }

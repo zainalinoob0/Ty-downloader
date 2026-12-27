@@ -7,7 +7,7 @@ import androidx.room.RoomDatabase
 
 @Database(
     entities = [DownloadItemEntity::class, CustomProviderEntity::class],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class ClipFetchDatabase : RoomDatabase() {
