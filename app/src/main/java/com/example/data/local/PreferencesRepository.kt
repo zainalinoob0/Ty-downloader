@@ -35,6 +35,7 @@ class PreferencesRepository(private val context: Context) {
         val EXTERNAL_API_ENABLED = booleanPreferencesKey("external_api_enabled")
         val EXTERNAL_API_AUTO_START = booleanPreferencesKey("external_api_auto_start")
         val EXTERNAL_API_KEY = stringPreferencesKey("external_api_key")
+        val AUTO_DOWNLOAD_AFTER_SELECT = booleanPreferencesKey("auto_download_after_select")
         val LOCAL_API_SERVER_ENABLED = booleanPreferencesKey("local_api_server_enabled")
         val LOCAL_API_SERVER_PORT = intPreferencesKey("local_api_server_port")
         val LOCAL_API_SERVER_ALLOW_LAN = booleanPreferencesKey("local_api_server_allow_lan")
@@ -58,8 +59,9 @@ class PreferencesRepository(private val context: Context) {
             autoRotateOnFail = prefs[Keys.AUTO_ROTATE_ON_FAIL] ?: true,
             rotationCooldownSeconds = prefs[Keys.ROTATION_COOLDOWN_SECONDS] ?: 60,
             externalApiEnabled = prefs[Keys.EXTERNAL_API_ENABLED] ?: true,
-            externalApiAutoStart = prefs[Keys.EXTERNAL_API_AUTO_START] ?: false,
+            externalApiAutoStart = prefs[Keys.EXTERNAL_API_AUTO_START] ?: true,
             externalApiKey = prefs[Keys.EXTERNAL_API_KEY].orEmpty(),
+            autoDownloadAfterSelect = prefs[Keys.AUTO_DOWNLOAD_AFTER_SELECT] ?: true,
             localApiServerEnabled = prefs[Keys.LOCAL_API_SERVER_ENABLED] ?: true,
             localApiServerPort = (prefs[Keys.LOCAL_API_SERVER_PORT] ?: AppPreferences.DEFAULT_LOCAL_API_PORT)
                 .coerceIn(1024, 65535),
@@ -119,6 +121,10 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun saveExternalApiKey(key: String) {
         context.clipFetchDataStore.edit { it[Keys.EXTERNAL_API_KEY] = key.trim() }
+    }
+
+    suspend fun saveAutoDownloadAfterSelect(enabled: Boolean) {
+        context.clipFetchDataStore.edit { it[Keys.AUTO_DOWNLOAD_AFTER_SELECT] = enabled }
     }
 
     suspend fun saveLocalApiServerEnabled(enabled: Boolean) {

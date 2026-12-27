@@ -394,6 +394,22 @@ object UrlParserAndCommandBuilder {
         """.trimIndent()
     }
 
+    fun buildRemoteControlRecipe(serverUrl: String, apiToken: String): String {
+        val base = serverUrl.trim().trimEnd('/').ifBlank { "http://127.0.0.1:8765" }
+        val authHeader = if (apiToken.isNotBlank()) " \\\n  -H \"Authorization: Bearer $apiToken\"" else ""
+        return """
+            # Check live app status & saved count:
+            curl "$base/api/v1/status"$authHeader
+
+            # Toggle auto-download or set default format/quality remotely:
+            curl -X POST "$base/api/v1/control"$authHeader \
+              -H "Content-Type: application/json" \
+              -d '{"action":"set_auto_download","enabled":true}'
+
+            # Actions: cancel_all | retry_failed | clear_history | set_defaults
+        """.trimIndent()
+    }
+
     fun buildProviderTemplateJson(): String = """
         {
           "providers": [

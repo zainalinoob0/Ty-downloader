@@ -136,6 +136,8 @@ fun FetchScreen(
     onMaxItemsChanged: (Int?) -> Unit,
     onStartBulkDownload: () -> Unit,
     onSaveBulkCli: () -> Unit,
+    autoDownloadAfterSelect: Boolean,
+    onAutoDownloadChanged: (Boolean) -> Unit,
     onOpenServerTab: () -> Unit,
     onOpenLibraryTab: () -> Unit,
     modifier: Modifier = Modifier
@@ -210,7 +212,9 @@ fun FetchScreen(
                     onSaveBulkCli = {
                         keyboard?.hide()
                         onSaveBulkCli()
-                    }
+                    },
+                    autoDownloadAfterSelect = autoDownloadAfterSelect,
+                    onAutoDownloadChanged = onAutoDownloadChanged
                 )
             }
 
@@ -432,7 +436,9 @@ private fun LinkInputCard(
     onQualityChanged: (VideoQuality) -> Unit,
     onMaxItemsChanged: (Int?) -> Unit,
     onStartBulkDownload: () -> Unit,
-    onSaveBulkCli: () -> Unit
+    onSaveBulkCli: () -> Unit,
+    autoDownloadAfterSelect: Boolean,
+    onAutoDownloadChanged: (Boolean) -> Unit
 ) {
     val isLoading = fetchState.inspectState is InspectUiState.Loading
     val detectedCount = fetchState.bulkUrlsDetected.size
@@ -505,6 +511,36 @@ private fun LinkInputCard(
                         )
                     },
                     modifier = Modifier.testTag("mode_bulk_chip")
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                    .clickable { onAutoDownloadChanged(!autoDownloadAfterSelect) }
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Auto-download after select",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    Text(
+                        text = if (autoDownloadAfterSelect) "Starts saving immediately on paste or share" else "Preview link first before downloading",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Switch(
+                    checked = autoDownloadAfterSelect,
+                    onCheckedChange = onAutoDownloadChanged,
+                    modifier = Modifier.testTag("auto_download_switch")
                 )
             }
 

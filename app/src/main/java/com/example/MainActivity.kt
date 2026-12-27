@@ -297,6 +297,8 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
                             onMaxItemsChanged = viewModel::updateMaxItems,
                             onStartBulkDownload = viewModel::startBulkDownload,
                             onSaveBulkCli = viewModel::saveBulkCliAndCopy,
+                            autoDownloadAfterSelect = preferences.autoDownloadAfterSelect,
+                            onAutoDownloadChanged = viewModel::saveAutoDownloadAfterSelect,
                             onOpenServerTab = { navigateTo(ClipFetchRoutes.SERVER) },
                             onOpenLibraryTab = { navigateTo(ClipFetchRoutes.LIBRARY) }
                         )
@@ -362,6 +364,7 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
                             onDefaultEmbedThumbChanged = viewModel::saveDefaultEmbedThumbnail,
                             onDefaultNumberPlaylistChanged = viewModel::saveDefaultNumberPlaylist,
                             onAutoInspectOnShareChanged = viewModel::saveAutoInspectOnShare,
+                            onAutoDownloadChanged = viewModel::saveAutoDownloadAfterSelect,
                             onThemeModeChanged = viewModel::saveThemeMode,
                             onClearHistory = viewModel::clearAllHistory
                         )

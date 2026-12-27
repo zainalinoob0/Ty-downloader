@@ -261,8 +261,14 @@ class DownloadRepository(
         urls: List<String>,
         channelTargetTab: String,
         options: DownloadOptions
-    ): Int {
-        var saved = 0
+    ): Int = saveBulkCliQueueReturningIds(urls, channelTargetTab, options).size
+
+    suspend fun saveBulkCliQueueReturningIds(
+        urls: List<String>,
+        channelTargetTab: String,
+        options: DownloadOptions
+    ): List<Long> {
+        val ids = mutableListOf<Long>()
         for (raw in urls) {
             val parsed = UrlParserAndCommandBuilder.parseLink(raw) ?: continue
             val resolvedUrl = if (parsed.linkType == LinkType.YOUTUBE_CHANNEL || parsed.linkType == LinkType.YOUTUBE_CHANNEL_SHORTS) {
@@ -275,7 +281,7 @@ class DownloadRepository(
             } else {
                 parsed.linkType
             }
-            dao.insert(
+            val id = dao.insert(
                 DownloadItemEntity(
                     url = raw,
                     canonicalUrl = resolvedUrl,
@@ -290,13 +296,36 @@ class DownloadRepository(
                     numberPlaylist = options.numberPlaylist,
                     status = DownloadStatus.QUEUED_CLI.name,
                     generatedCommand = UrlParserAndCommandBuilder.buildKeyCutCliCommand(resolvedUrl, options),
-                    providerUsed = "CLI Batch"
+                    providerUsed = "Saved in App"
                 )
             )
-            saved++
+            ids.add(id)
         }
-        return saved
+        return ids
     }
+
+    suspend fun hasEnabledLocalProvider(): Boolean = providerDao.getEnabledProviders().isNotEmpty()
+
+    suspend fun cancelAllActive(): Int {
+        val activeIds = runningJobs.keys.toList()
+        activeIds.forEach { cancelItem(it) }
+        return activeIds.size
+    }
+
+    suspend fun retryAllFailed(serverUrl: String, apiToken: String): Int {
+        val failed = dao.observeAll().first().filter { item ->
+            item.status == DownloadStatus.FAILED.name || item.status == DownloadStatus.CANCELLED.name
+        }
+        failed.forEach { retryItem(it, serverUrl, apiToken) }
+        return failed.size
+    }
+
+    suspend fun saveDefaultFormat(format: DownloadFormat) = preferencesRepository.saveDefaultFormat(format)
+
+    suspend fun saveDefaultQuality(quality: VideoQuality) = preferencesRepository.saveDefaultQuality(quality)
+
+    suspend fun saveAutoDownloadAfterSelect(enabled: Boolean) =
+        preferencesRepository.saveAutoDownloadAfterSelect(enabled)
 
     suspend fun sendExistingToKeyCut(
         item: DownloadItemEntity,

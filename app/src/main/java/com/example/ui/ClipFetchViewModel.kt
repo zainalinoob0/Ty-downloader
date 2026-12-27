@@ -253,12 +253,21 @@ class ClipFetchViewModel(
                     }
                     if (prefs.externalApiAutoStart) {
                         val opts = _fetchState.value.options
-                        if (media.linkType.isDirectMedia) {
-                            repository.startDirectDownload(media, opts)
-                        } else {
-                            repository.startRoutedDownload(media, opts, prefs.companionServerUrl, prefs.apiToken)
+                        val hasUpstream = repository.hasEnabledLocalProvider() || prefs.companionServerUrl.isNotBlank()
+                        when {
+                            media.linkType.isDirectMedia -> {
+                                repository.startDirectDownload(media, opts)
+                                _events.emit(UiEvent.ShowMessage("Auto-started download — saving in app"))
+                            }
+                            hasUpstream -> {
+                                repository.startRoutedDownload(media, opts, prefs.companionServerUrl, prefs.apiToken)
+                                _events.emit(UiEvent.ShowMessage("Auto-started download from external app"))
+                            }
+                            else -> {
+                                repository.saveQueuedCliItem(media, opts)
+                                _events.emit(UiEvent.ShowMessage("Saved link in ClipFetch queue"))
+                            }
                         }
-                        _events.emit(UiEvent.ShowMessage("Auto-started download from external app"))
                         _events.emit(UiEvent.SwitchToLibrary)
                     } else {
                         _events.emit(UiEvent.ShowMessage("Loaded link from external app"))
@@ -286,16 +295,37 @@ class ClipFetchViewModel(
             val result = repository.inspectLink(raw)
             result.fold(
                 onSuccess = { media ->
+                    val updatedOptions = if (media.linkType == LinkType.DIRECT_AUDIO) {
+                        _fetchState.value.options.copy(format = DownloadFormat.MP3)
+                    } else {
+                        _fetchState.value.options
+                    }
                     _fetchState.update {
                         it.copy(
                             detectedLinkType = media.linkType,
                             inspectState = InspectUiState.Success(media),
-                            options = if (media.linkType == LinkType.DIRECT_AUDIO) {
-                                it.options.copy(format = DownloadFormat.MP3)
-                            } else {
-                                it.options
-                            }
+                            options = updatedOptions
                         )
+                    }
+                    val prefs = repository.preferencesFlow.first()
+                    if (prefs.autoDownloadAfterSelect) {
+                        val hasUpstream = repository.hasEnabledLocalProvider() || prefs.companionServerUrl.isNotBlank()
+                        when {
+                            media.linkType.isDirectMedia -> {
+                                repository.startDirectDownload(media, updatedOptions)
+                                _events.emit(UiEvent.ShowMessage("Auto-started download — saving to Download/ClipFetch"))
+                                _events.emit(UiEvent.SwitchToLibrary)
+                            }
+                            hasUpstream -> {
+                                repository.startRoutedDownload(media, updatedOptions, prefs.companionServerUrl, prefs.apiToken)
+                                _events.emit(UiEvent.ShowMessage("Auto-started download in ClipFetch"))
+                                _events.emit(UiEvent.SwitchToLibrary)
+                            }
+                            else -> {
+                                repository.saveQueuedCliItem(media, updatedOptions)
+                                _events.emit(UiEvent.ShowMessage("Saved in app queue. Connect a provider or KeyCut server to download automatically."))
+                            }
+                        }
                     }
                 },
                 onFailure = { ex ->
@@ -660,6 +690,18 @@ class ClipFetchViewModel(
         viewModelScope.launch {
             preferencesRepository.saveExternalApiKey(key)
             _events.emit(UiEvent.ShowMessage("API control key saved"))
+        }
+    }
+
+    fun saveAutoDownloadAfterSelect(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.saveAutoDownloadAfterSelect(enabled)
+            _events.emit(
+                UiEvent.ShowMessage(
+                    if (enabled) "Auto-download enabled after selecting a link"
+                    else "Auto-download paused — manual start mode"
+                )
+            )
         }
     }
 

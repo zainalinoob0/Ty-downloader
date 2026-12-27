@@ -94,10 +94,11 @@ import com.example.ui.theme.HeroDarkScrimStart
 import org.json.JSONArray
 
 private enum class ApiRecipeTab(val label: String) {
-    INTENT("Intent / Termux"),
     CURL("cURL"),
+    CONTROL("Control"),
     PYTHON("Python"),
-    JS("JS Fetch")
+    JS("JS Fetch"),
+    INTENT("Intent / Termux")
 }
 
 @Composable
@@ -130,6 +131,7 @@ fun ServerScreen(
     onDefaultEmbedThumbChanged: (Boolean) -> Unit,
     onDefaultNumberPlaylistChanged: (Boolean) -> Unit,
     onAutoInspectOnShareChanged: (Boolean) -> Unit,
+    onAutoDownloadChanged: (Boolean) -> Unit,
     onThemeModeChanged: (ThemeMode) -> Unit,
     onClearHistory: () -> Unit,
     modifier: Modifier = Modifier
@@ -164,10 +166,11 @@ fun ServerScreen(
     val localBaseUrl = localApiStatus.baseUrl
     val recipeCode = remember(activeRecipeTab, localBaseUrl, preferences.externalApiKey) {
         when (activeRecipeTab) {
-            ApiRecipeTab.INTENT -> UrlParserAndCommandBuilder.buildAndroidIntentRecipe(preferences.externalApiKey)
             ApiRecipeTab.CURL -> UrlParserAndCommandBuilder.buildCurlRecipe(localBaseUrl, preferences.externalApiKey)
+            ApiRecipeTab.CONTROL -> UrlParserAndCommandBuilder.buildRemoteControlRecipe(localBaseUrl, preferences.externalApiKey)
             ApiRecipeTab.PYTHON -> UrlParserAndCommandBuilder.buildPythonApiRecipe(localBaseUrl, preferences.externalApiKey)
             ApiRecipeTab.JS -> UrlParserAndCommandBuilder.buildJsFetchRecipe(localBaseUrl, preferences.externalApiKey)
+            ApiRecipeTab.INTENT -> UrlParserAndCommandBuilder.buildAndroidIntentRecipe(preferences.externalApiKey)
         }
     }
 
@@ -254,7 +257,7 @@ fun ServerScreen(
                                     tint = if (localApiStatus.running) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                                 Spacer(Modifier.width(8.dp))
-                                Text("Built-in Localhost API", style = MaterialTheme.typography.titleLarge)
+                                Text("Remote Control API (Built-in)", style = MaterialTheme.typography.titleLarge)
                             }
                             Surface(
                                 color = if (localApiStatus.running) {
@@ -278,7 +281,7 @@ fun ServerScreen(
                         }
 
                         Text(
-                            text = "Connect other apps directly to ClipFetch to trigger YouTube downloads, inspect links, check progress, and fetch saved files from Download/ClipFetch.",
+                            text = "ClipFetch hosts this API for remote control from any app, script, or browser. All requests, queue records, and downloaded media are saved right inside the app (Library & Download/ClipFetch).",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -391,9 +394,9 @@ fun ServerScreen(
                                 modifier = Modifier.padding(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Text("Live Endpoints", style = MaterialTheme.typography.labelMedium)
+                                Text("Remote Control Endpoints", style = MaterialTheme.typography.labelMedium)
                                 Text(
-                                    text = "POST /api/v1/youtube  ·  POST /api/v1/download\nGET  /api/v1/inspect?url=...  ·  GET /api/v1/jobs\nGET  /api/v1/files  ·  GET /api/v1/files/{name}\nGET  /api/v1/health  ·  GET /api/v1/providers",
+                                    text = "POST /api/v1/youtube  ·  POST /api/v1/download\nPOST /api/v1/control  ·  GET  /api/v1/status\nGET  /api/v1/jobs  ·  POST /api/v1/jobs/{id}/retry\nGET  /api/v1/files  ·  GET  /api/v1/files/{name}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -934,6 +937,7 @@ fun ServerScreen(
                         PrefsSwitchRow("Embed thumbnail by default", preferences.defaultEmbedThumbnail, onDefaultEmbedThumbChanged)
                         PrefsSwitchRow("Number playlist items", preferences.defaultNumberPlaylist, onDefaultNumberPlaylistChanged)
                         PrefsSwitchRow("Auto-inspect shared links", preferences.autoInspectOnShare, onAutoInspectOnShareChanged)
+                        PrefsSwitchRow("Auto-download after select", preferences.autoDownloadAfterSelect, onAutoDownloadChanged)
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 

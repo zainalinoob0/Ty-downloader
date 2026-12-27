@@ -4,7 +4,9 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.remote.CustomProviderEngine
 import com.example.domain.UrlParserAndCommandBuilder
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -158,7 +160,76 @@ class ExampleRobolectricTest {
                     assertTrue(json.has("files"))
                 }
 
+                // 5. Remote status & control endpoints
+                val statusReq = okhttp3.Request.Builder()
+                    .url("http://127.0.0.1:$port/api/v1/status")
+                    .header("Authorization", "Bearer kc_test_key")
+                    .get()
+                    .build()
+                client.newCall(statusReq).execute().use { res ->
+                    assertEquals(200, res.code)
+                    val json = JSONObject(res.body?.string().orEmpty())
+                    assertTrue(json.getBoolean("ok"))
+                    assertTrue(json.has("auto_download_after_select"))
+                    assertTrue(json.has("save_folder"))
+                }
+
+                val jsonMedia = "application/json; charset=utf-8".toMediaType()
+                val controlBody = """{"action":"set_auto_download","enabled":false}""".toRequestBody(jsonMedia)
+                val controlReq = okhttp3.Request.Builder()
+                    .url("http://127.0.0.1:$port/api/v1/control")
+                    .header("Authorization", "Bearer kc_test_key")
+                    .post(controlBody)
+                    .build()
+                client.newCall(controlReq).execute().use { res ->
+                    assertEquals(200, res.code)
+                    val json = JSONObject(res.body?.string().orEmpty())
+                    assertTrue(json.getBoolean("ok"))
+                    assertEquals(false, json.getBoolean("auto_download_after_select"))
+                }
+
+                // Restore auto-download default back to true via control endpoint
+                val restoreBody = """{"action":"set_auto_download","enabled":true}""".toRequestBody(jsonMedia)
+                client.newCall(
+                    okhttp3.Request.Builder()
+                        .url("http://127.0.0.1:$port/api/v1/control")
+                        .header("Authorization", "Bearer kc_test_key")
+                        .post(restoreBody)
+                        .build()
+                ).execute().use { res ->
+                    assertEquals(200, res.code)
+                }
+
+                // 6. Remote YouTube trigger saves in app queue when no upstream extractor is configured
+                val ytBody = """{"url":"https://youtu.be/dQw4w9WgXcQ","format":"mp3"}""".toRequestBody(jsonMedia)
+                val ytReq = okhttp3.Request.Builder()
+                    .url("http://127.0.0.1:$port/api/v1/youtube")
+                    .header("Authorization", "Bearer kc_test_key")
+                    .post(ytBody)
+                    .build()
+                var createdJobId = -1L
+                client.newCall(ytReq).execute().use { res ->
+                    assertEquals(202, res.code)
+                    val json = JSONObject(res.body?.string().orEmpty())
+                    assertTrue(json.getBoolean("ok"))
+                    assertTrue(json.getBoolean("saved_in_app"))
+                    createdJobId = json.getLong("job_id")
+                    assertTrue(createdJobId > 0L)
+                }
+
+                // Clean up created test job via DELETE
+                client.newCall(
+                    okhttp3.Request.Builder()
+                        .url("http://127.0.0.1:$port/api/v1/jobs/$createdJobId")
+                        .header("Authorization", "Bearer kc_test_key")
+                        .delete()
+                        .build()
+                ).execute().use { res ->
+                    assertEquals(200, res.code)
+                }
+
                 assertTrue(UrlParserAndCommandBuilder.buildCurlRecipe("", "kc_test_key").contains("127.0.0.1:8765/api/v1/youtube"))
+                assertTrue(UrlParserAndCommandBuilder.buildRemoteControlRecipe("", "kc_test_key").contains("/api/v1/control"))
             } finally {
                 server.stop()
                 prefs.saveExternalApiKey("")

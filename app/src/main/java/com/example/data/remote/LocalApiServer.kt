@@ -169,6 +169,8 @@ class LocalApiServer(
                         "endpoints",
                         JSONArray()
                             .put("GET /api/v1/health")
+                            .put("GET /api/v1/status")
+                            .put("POST /api/v1/control")
                             .put("GET /api/v1/inspect?url=https://youtu.be/VIDEO_ID")
                             .put("POST /api/v1/download")
                             .put("POST /api/v1/youtube")
@@ -176,6 +178,8 @@ class LocalApiServer(
                             .put("GET /api/v1/jobs")
                             .put("GET /api/v1/jobs/{id}")
                             .put("POST /api/v1/jobs/{id}/cancel")
+                            .put("POST /api/v1/jobs/{id}/retry")
+                            .put("DELETE /api/v1/jobs/{id}")
                             .put("GET /api/v1/files")
                             .put("GET /api/v1/files/{filename}")
                             .put("GET /api/v1/providers")
@@ -266,6 +270,42 @@ class LocalApiServer(
             )
         }
 
+        if (req.method == "GET" && path == "/api/v1/status") {
+            val items = repository.itemsFlow.first()
+            val files = repository.scanDownloadedFolder()
+            val activeCount = items.count { item ->
+                DownloadStatus.entries.firstOrNull { it.name == item.status }?.isActive == true
+            }
+            val queuedCount = items.count { it.status == DownloadStatus.QUEUED_CLI.name }
+            val completedCount = items.count { it.status == DownloadStatus.COMPLETED.name }
+            val failedCount = items.count { it.status == DownloadStatus.FAILED.name }
+            val hasUpstream = repository.hasEnabledLocalProvider() || prefs.companionServerUrl.isNotBlank()
+            writeJson(
+                output = output,
+                status = 200,
+                reason = "OK",
+                json = JSONObject()
+                    .put("ok", true)
+                    .put("base_url", _status.value.baseUrl)
+                    .put("auto_download_after_select", prefs.autoDownloadAfterSelect)
+                    .put("external_api_auto_start", prefs.externalApiAutoStart)
+                    .put("default_format", prefs.defaultFormat.extension)
+                    .put("default_quality", prefs.defaultQuality.keycutValue)
+                    .put("upstream_ready", hasUpstream)
+                    .put("save_folder", repository.folderDisplayPath)
+                    .put("active_downloads", activeCount)
+                    .put("queued_in_app", queuedCount)
+                    .put("completed_downloads", completedCount)
+                    .put("failed_downloads", failedCount)
+                    .put("saved_files", files.size)
+            )
+            return 200
+        }
+
+        if (req.method == "POST" && path == "/api/v1/control") {
+            return handleRemoteControl(req, prefs, output)
+        }
+
         if ((req.method == "POST" && (path == "/api/v1/download" || path == "/api/v1/youtube")) ||
             (req.method == "GET" && path == "/api/v1/download")
         ) {
@@ -316,6 +356,38 @@ class LocalApiServer(
                     .put("ok", true)
                     .put("job_id", id)
                     .put("status", DownloadStatus.CANCELLED.name)
+            )
+            return 200
+        }
+
+        if (req.method == "POST" && path.startsWith("/api/v1/jobs/") && path.endsWith("/retry")) {
+            val idPart = path.removePrefix("/api/v1/jobs/").removeSuffix("/retry")
+            val id = idPart.toLongOrNull() ?: return badRequest(output, "Invalid job ID.")
+            val item = repository.getItemById(id) ?: return notFound(output, "Job $id not found.")
+            repository.retryItem(item, prefs.companionServerUrl, prefs.apiToken)
+            writeJson(
+                output = output,
+                status = 202,
+                reason = "Accepted",
+                json = JSONObject()
+                    .put("ok", true)
+                    .put("job_id", id)
+                    .put("status", "retrying")
+            )
+            return 202
+        }
+
+        if (req.method == "DELETE" && path.startsWith("/api/v1/jobs/")) {
+            val id = path.removePrefix("/api/v1/jobs/").toLongOrNull()
+                ?: return badRequest(output, "Invalid job ID.")
+            repository.deleteItem(id)
+            writeJson(
+                output = output,
+                status = 200,
+                reason = "OK",
+                json = JSONObject()
+                    .put("ok", true)
+                    .put("deleted_job_id", id)
             )
             return 200
         }
@@ -472,6 +544,9 @@ class LocalApiServer(
             maxItems = maxItems
         )
 
+        val hasUpstream = repository.hasEnabledLocalProvider() || prefs.companionServerUrl.isNotBlank()
+        var savedOnlyInQueue = false
+
         val jobIds = if (cleanedUrls.size == 1 && !channelTab.equals("shorts", ignoreCase = true)) {
             val singleUrl = cleanedUrls.first()
             val parsed = UrlParserAndCommandBuilder.parseLink(singleUrl)
@@ -479,13 +554,18 @@ class LocalApiServer(
                 return badRequest(output, "Unsupported or invalid URL: $singleUrl")
             }
             if (parsed.linkType.isBulkTarget) {
-                repository.startBulkBatchReturningIds(
-                    urls = cleanedUrls,
-                    channelTargetTab = channelTab,
-                    options = options,
-                    serverUrl = prefs.companionServerUrl,
-                    apiToken = prefs.apiToken
-                )
+                if (hasUpstream) {
+                    repository.startBulkBatchReturningIds(
+                        urls = cleanedUrls,
+                        channelTargetTab = channelTab,
+                        options = options,
+                        serverUrl = prefs.companionServerUrl,
+                        apiToken = prefs.apiToken
+                    )
+                } else {
+                    savedOnlyInQueue = true
+                    repository.saveBulkCliQueueReturningIds(cleanedUrls, channelTab, options)
+                }
             } else {
                 val inspected = repository.inspectLink(singleUrl).getOrNull()
                 val media = inspected ?: com.example.data.model.InspectedMedia(
@@ -498,21 +578,32 @@ class LocalApiServer(
                     videoId = parsed.videoId,
                     playlistId = parsed.playlistId
                 )
-                val id = if (media.linkType.isDirectMedia) {
-                    repository.startDirectDownload(media, options)
-                } else {
-                    repository.startRoutedDownload(media, options, prefs.companionServerUrl, prefs.apiToken)
+                val id = when {
+                    media.linkType.isDirectMedia -> repository.startDirectDownload(media, options)
+                    hasUpstream -> repository.startRoutedDownload(media, options, prefs.companionServerUrl, prefs.apiToken)
+                    else -> {
+                        savedOnlyInQueue = true
+                        repository.saveQueuedCliItem(media, options)
+                    }
                 }
                 listOf(id)
             }
         } else {
-            repository.startBulkBatchReturningIds(
-                urls = cleanedUrls,
-                channelTargetTab = channelTab,
-                options = options,
-                serverUrl = prefs.companionServerUrl,
-                apiToken = prefs.apiToken
-            )
+            val hasOnlyDirect = cleanedUrls.all {
+                UrlParserAndCommandBuilder.parseLink(it)?.linkType?.isDirectMedia == true
+            }
+            if (hasUpstream || hasOnlyDirect) {
+                repository.startBulkBatchReturningIds(
+                    urls = cleanedUrls,
+                    channelTargetTab = channelTab,
+                    options = options,
+                    serverUrl = prefs.companionServerUrl,
+                    apiToken = prefs.apiToken
+                )
+            } else {
+                savedOnlyInQueue = true
+                repository.saveBulkCliQueueReturningIds(cleanedUrls, channelTab, options)
+            }
         }
 
         if (jobIds.isEmpty()) {
@@ -528,7 +619,8 @@ class LocalApiServer(
             reason = "Accepted",
             json = JSONObject()
                 .put("ok", true)
-                .put("status", "queued")
+                .put("status", if (savedOnlyInQueue) "saved_in_app" else "downloading")
+                .put("saved_in_app", true)
                 .put("count", jobIds.size)
                 .put("job_id", jobIds.first())
                 .put("job_ids", idsJson)
@@ -536,8 +628,79 @@ class LocalApiServer(
                 .put("save_folder", repository.folderDisplayPath)
                 .put("format", format.extension)
                 .put("quality", quality.keycutValue)
+                .put(
+                    "message",
+                    if (savedOnlyInQueue) {
+                        "Saved in ClipFetch app queue. Configure a provider or KeyCut server to fetch stream automatically."
+                    } else {
+                        "Download started automatically inside ClipFetch."
+                    }
+                )
         )
         return 202
+    }
+
+    private suspend fun handleRemoteControl(
+        req: ParsedHttpRequest,
+        prefs: AppPreferences,
+        output: OutputStream
+    ): Int {
+        val bodyJson = runCatching { JSONObject(req.body) }.getOrNull()
+            ?: return badRequest(output, "Invalid JSON request body.")
+        val action = bodyJson.optString("action").trim().lowercase(Locale.US)
+        when (action) {
+            "cancel_all" -> {
+                val cancelled = repository.cancelAllActive()
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action).put("cancelled", cancelled))
+                return 200
+            }
+            "retry_failed" -> {
+                val retried = repository.retryAllFailed(prefs.companionServerUrl, prefs.apiToken)
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action).put("retried", retried))
+                return 200
+            }
+            "clear_history" -> {
+                repository.clearAll()
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action))
+                return 200
+            }
+            "set_auto_download" -> {
+                val enabled = bodyJson.optBoolean("enabled", true)
+                repository.saveAutoDownloadAfterSelect(enabled)
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action).put("auto_download_after_select", enabled))
+                return 200
+            }
+            "set_defaults" -> {
+                val fmtRaw = bodyJson.optString("format").takeIf { it.isNotBlank() }
+                if (fmtRaw != null) {
+                    val fmt = if (fmtRaw.equals("mp3", true) || fmtRaw.equals("audio", true)) DownloadFormat.MP3 else DownloadFormat.MP4
+                    repository.saveDefaultFormat(fmt)
+                }
+                val qRaw = bodyJson.optString("quality").takeIf { it.isNotBlank() }
+                if (qRaw != null) {
+                    val q = VideoQuality.entries.firstOrNull {
+                        it.keycutValue.equals(qRaw, true) || it.label.equals(qRaw, true) || it.name.equals(qRaw, true)
+                    } ?: prefs.defaultQuality
+                    repository.saveDefaultQuality(q)
+                }
+                val updated = repository.preferencesFlow.first()
+                writeJson(
+                    output,
+                    200,
+                    "OK",
+                    JSONObject()
+                        .put("ok", true)
+                        .put("action", action)
+                        .put("default_format", updated.defaultFormat.extension)
+                        .put("default_quality", updated.defaultQuality.keycutValue)
+                )
+                return 200
+            }
+            else -> return badRequest(
+                output,
+                "Unsupported action '$action'. Use: cancel_all, retry_failed, clear_history, set_auto_download, set_defaults."
+            )
+        }
     }
 
     private fun isAuthorized(req: ParsedHttpRequest, configuredKey: String): Boolean {
@@ -684,7 +847,7 @@ class LocalApiServer(
             append("Content-Type: application/json; charset=utf-8\r\n")
             append("Content-Length: ${bytes.size}\r\n")
             append("Access-Control-Allow-Origin: *\r\n")
-            append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+            append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n")
             append("Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n")
             append("Connection: close\r\n\r\n")
         }.toByteArray(StandardCharsets.US_ASCII)
@@ -697,7 +860,7 @@ class LocalApiServer(
         val headers = buildString {
             append("HTTP/1.1 $status $reason\r\n")
             append("Access-Control-Allow-Origin: *\r\n")
-            append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+            append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n")
             append("Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n")
             append("Content-Length: 0\r\n")
             append("Connection: close\r\n\r\n")
