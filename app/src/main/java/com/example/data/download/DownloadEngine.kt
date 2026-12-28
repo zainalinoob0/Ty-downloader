@@ -50,6 +50,11 @@ class DownloadEngine(
     ): Result<DownloadedFileResult> = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url(url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+            )
+            .header("Accept", "*/*")
             .apply {
                 if (apiToken.isNotBlank()) header("Authorization", "Bearer $apiToken")
             }
@@ -70,62 +75,85 @@ class DownloadEngine(
 
                 val body = response.body ?: throw IOException("Empty download response")
                 val totalBytes = body.contentLength()
-                val headerMime = response.header("Content-Type")?.substringBefore(';')?.trim()
-                val extFromMime = headerMime?.let {
-                    MimeTypeMap.getSingleton().getExtensionFromMimeType(it)
-                }
-                val finalExt = extFromMime?.takeIf { it.isNotBlank() } ?: extension.ifBlank { "mp4" }
-                val mimeType = headerMime?.takeIf { it.isNotBlank() }
-                    ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(finalExt)
-                    ?: "video/mp4"
+                val headerMime = response.header("Content-Type")
+                val contentDisposition = response.header("Content-Disposition")
+                val finalResponseUrl = response.request.url.toString()
 
-                val safeName = UrlParserAndCommandBuilder.sanitizeFileName(preferredBaseName)
-                val fileName = if (safeName.endsWith(".$finalExt", ignoreCase = true)) {
-                    safeName
-                } else {
-                    "$safeName.$finalExt"
-                }
-
-                val outputStream: OutputStream
-                val resultUriString: String
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val values = ContentValues().apply {
-                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                        put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ClipFetch")
-                        put(MediaStore.Downloads.IS_PENDING, 1)
+                body.byteStream().use { input ->
+                    // Peek initial bytes so magic-byte detection determines the true container
+                    // before creating the MediaStore record (which locks DISPLAY_NAME / MIME_TYPE).
+                    val headerBuf = ByteArray(64)
+                    var peekLen = 0
+                    while (peekLen < headerBuf.size) {
+                        val r = input.read(headerBuf, peekLen, headerBuf.size - peekLen)
+                        if (r == -1) break
+                        peekLen += r
                     }
-                    val uri = context.contentResolver.insert(
-                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                        values
-                    ) ?: throw IOException("Unable to create file in Downloads")
-                    mediaStoreUri = uri
-                    outputStream = context.contentResolver.openOutputStream(uri)
-                        ?: throw IOException("Unable to open Downloads output stream")
-                    resultUriString = uri.toString()
-                } else {
-                    val dir = File(
-                        context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
-                        "ClipFetch"
-                    ).apply { mkdirs() }
-                    val file = File(dir, fileName)
-                    legacyFile = file
-                    outputStream = FileOutputStream(file)
-                    val uri = FileProvider.getUriForFile(
-                        context,
-                        "${context.packageName}.fileprovider",
-                        file
+                    if (peekLen == 0) {
+                        throw IOException("Downloaded file is empty")
+                    }
+                    val headerBytes = if (peekLen == headerBuf.size) headerBuf else headerBuf.copyOf(peekLen)
+
+                    if (MediaFormatResolver.isErrorResponse(headerMime, headerBytes)) {
+                        throw IOException("Server returned an error page (${headerMime?.substringBefore(';')?.trim() ?: "non-media"}) instead of a video/audio file")
+                    }
+
+                    val resolved = MediaFormatResolver.resolve(
+                        headerMime = headerMime,
+                        contentDisposition = contentDisposition,
+                        responseUrl = finalResponseUrl,
+                        originalUrl = url,
+                        requestedExtension = extension,
+                        headerBytes = headerBytes
                     )
-                    resultUriString = uri.toString()
-                }
+                    val finalExt = resolved.extension
+                    val mimeType = resolved.mimeType
 
-                var downloadedBytes = 0L
-                var lastReportTime = System.currentTimeMillis()
-                var lastReportBytes = 0L
+                    val safeName = UrlParserAndCommandBuilder.sanitizeFileName(preferredBaseName)
+                    val fileName = MediaFormatResolver.buildOutputFileName(safeName, finalExt)
 
-                outputStream.use { out ->
-                    body.byteStream().use { input ->
+                    val outputStream: OutputStream
+                    val resultUriString: String
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                            put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ClipFetch")
+                            put(MediaStore.Downloads.IS_PENDING, 1)
+                        }
+                        val uri = context.contentResolver.insert(
+                            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                            values
+                        ) ?: throw IOException("Unable to create file in Downloads")
+                        mediaStoreUri = uri
+                        outputStream = context.contentResolver.openOutputStream(uri)
+                            ?: throw IOException("Unable to open Downloads output stream")
+                        resultUriString = uri.toString()
+                    } else {
+                        val dir = File(
+                            context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
+                            "ClipFetch"
+                        ).apply { mkdirs() }
+                        val file = File(dir, fileName)
+                        legacyFile = file
+                        outputStream = FileOutputStream(file)
+                        val uri = FileProvider.getUriForFile(
+                            context,
+                            "${context.packageName}.fileprovider",
+                            file
+                        )
+                        resultUriString = uri.toString()
+                    }
+
+                    var downloadedBytes = 0L
+                    var lastReportTime = System.currentTimeMillis()
+                    var lastReportBytes = 0L
+
+                    outputStream.use { out ->
+                        out.write(headerBytes, 0, peekLen)
+                        downloadedBytes += peekLen
+
                         val buffer = ByteArray(16 * 1024)
                         while (true) {
                             val read = input.read(buffer)
@@ -156,26 +184,26 @@ class DownloadEngine(
                         }
                         out.flush()
                     }
-                }
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    mediaStoreUri?.let { pendingUri ->
-                        val completeValues = ContentValues().apply {
-                            put(MediaStore.Downloads.IS_PENDING, 0)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        mediaStoreUri?.let { pendingUri ->
+                            val completeValues = ContentValues().apply {
+                                put(MediaStore.Downloads.IS_PENDING, 0)
+                            }
+                            context.contentResolver.update(pendingUri, completeValues, null, null)
                         }
-                        context.contentResolver.update(pendingUri, completeValues, null, null)
                     }
-                }
 
-                val finalTotal = if (totalBytes > 0L) totalBytes else downloadedBytes
-                Result.success(
-                    DownloadedFileResult(
-                        uri = resultUriString,
-                        fileName = fileName,
-                        mimeType = mimeType,
-                        totalBytes = finalTotal
+                    val finalTotal = if (totalBytes > 0L) totalBytes else downloadedBytes
+                    Result.success(
+                        DownloadedFileResult(
+                            uri = resultUriString,
+                            fileName = fileName,
+                            mimeType = mimeType,
+                            totalBytes = finalTotal
+                        )
                     )
-                )
+                }
             }
         } catch (ce: CancellationException) {
             cleanupPartial(mediaStoreUri, legacyFile)

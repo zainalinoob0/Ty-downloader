@@ -371,10 +371,13 @@ class CustomProviderEngine(
                 val thumb = entry.extractThumbnail
                     .takeIf { it.isNotBlank() }
                     ?.let { dig(json, it)?.toString()?.takeIf { s -> s.isNotBlank() } }
-                val ext = entry.extractExt
+                val rawExt = entry.extractExt
                     .takeIf { it.isNotBlank() }
                     ?.let { dig(json, it)?.toString()?.trimStart('.')?.takeIf { s -> s.isNotBlank() } }
-                    ?: "mp4"
+                val ext = com.example.data.download.MediaFormatResolver.sanitizeExtension(
+                    rawExt,
+                    fallback = format.extension
+                )
 
                 ProviderCallResult(
                     provider = entry.name,

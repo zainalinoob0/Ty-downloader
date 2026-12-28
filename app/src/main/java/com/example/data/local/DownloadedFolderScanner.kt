@@ -99,22 +99,33 @@ class DownloadedFolderScanner(private val context: Context) {
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idCol)
                     val name = cursor.getString(nameCol) ?: continue
-                    val mime = cursor.getString(mimeCol) ?: "application/octet-stream"
+                    val rawMime = cursor.getString(mimeCol) ?: ""
+                    val extLower = name.substringAfterLast('.', "").lowercase()
+                    val isKnownAudioExt = extLower in com.example.data.download.MediaFormatResolver.AUDIO_EXTENSIONS
+                    val mime = if (rawMime.isBlank() || rawMime.equals("application/octet-stream", ignoreCase = true)) {
+                        if (extLower in com.example.data.download.MediaFormatResolver.ALLOWED_MEDIA_EXTENSIONS) {
+                            com.example.data.download.MediaFormatResolver.mimeForExtension(extLower, isKnownAudioExt)
+                        } else {
+                            "video/mp4"
+                        }
+                    } else {
+                        rawMime
+                    }
                     val size = cursor.getLong(sizeCol)
                     val modified = cursor.getLong(modCol) * 1000L
                     val contentUri = ContentUris.withAppendedId(
                         MediaStore.Downloads.EXTERNAL_CONTENT_URI,
                         id
                     )
-                    val ext = name.substringAfterLast('.', "").uppercase()
-                    val isAudio = mime.startsWith("audio/") || ext in setOf("MP3", "M4A", "WAV", "OGG", "FLAC")
+                    val ext = extLower.uppercase()
+                    val isAudio = mime.startsWith("audio/") || isKnownAudioExt
                     result.add(
                         LocalDownloadedFile(
                             id = "ms_$id",
                             displayName = name,
                             uri = contentUri.toString(),
                             mimeType = mime,
-                            extension = ext.ifBlank { if (isAudio) "MP3" else "MP4" },
+                            extension = ext.ifBlank { if (isAudio) "M4A" else "MP4" },
                             sizeBytes = size,
                             dateModifiedMs = modified,
                             isAudio = isAudio
@@ -138,7 +149,14 @@ class DownloadedFolderScanner(private val context: Context) {
             ?.mapNotNull { file ->
                 runCatching {
                     val ext = file.extension.lowercase()
-                    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "video/mp4"
+                    val isKnownAudioExt = ext in com.example.data.download.MediaFormatResolver.AUDIO_EXTENSIONS
+                    val mime = if (ext in com.example.data.download.MediaFormatResolver.ALLOWED_MEDIA_EXTENSIONS) {
+                        com.example.data.download.MediaFormatResolver.mimeForExtension(ext, isKnownAudioExt)
+                    } else {
+                        MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                            ?.takeUnless { it.equals("application/octet-stream", ignoreCase = true) }
+                            ?: "video/mp4"
+                    }
                     val uri = FileProvider.getUriForFile(
                         context,
                         "${context.packageName}.fileprovider",
@@ -152,7 +170,7 @@ class DownloadedFolderScanner(private val context: Context) {
                         extension = ext.uppercase().ifBlank { "MP4" },
                         sizeBytes = file.length(),
                         dateModifiedMs = file.lastModified(),
-                        isAudio = mime.startsWith("audio/"),
+                        isAudio = mime.startsWith("audio/") || isKnownAudioExt,
                         legacyPath = file.absolutePath
                     )
                 }.getOrNull()
