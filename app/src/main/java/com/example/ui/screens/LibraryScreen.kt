@@ -1,8 +1,10 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,36 +29,45 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Cancel
+import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -79,6 +90,7 @@ import com.example.domain.UrlParserAndCommandBuilder
 import com.example.ui.LibraryFilter
 import com.example.ui.components.AndroidIntentHelpers
 import com.example.ui.components.CodeSnippetBox
+import com.example.ui.components.DownloadProgressTelemetry
 import com.example.ui.components.DownloadStatusBadge
 import com.example.ui.components.LinkTypeBadge
 import com.example.ui.components.LocalBannerImage
@@ -96,20 +108,39 @@ fun LibraryScreen(
     searchQuery: String,
     selectedItemId: Long?,
     serverHealth: ServerHealth,
+    watchedKeys: Set<String>,
     onFilterChanged: (LibraryFilter) -> Unit,
     onSearchChanged: (String) -> Unit,
     onSelectDetail: (Long?) -> Unit,
+    onPause: (Long) -> Unit,
+    onResume: (DownloadItemEntity) -> Unit,
     onCancel: (Long) -> Unit,
     onRetry: (DownloadItemEntity) -> Unit,
     onRetryFreeDirect: (DownloadItemEntity) -> Unit,
     onSendToServer: (DownloadItemEntity) -> Unit,
     onCopyCommand: (String) -> Unit,
+    onToggleWatched: (DownloadItemEntity) -> Unit,
     onDelete: (Long) -> Unit,
+    onDeleteMultiple: (Set<Long>) -> Unit,
+    onPauseMultiple: (Set<Long>) -> Unit,
+    onResumeMultiple: (Set<Long>) -> Unit,
     onPlayOffline: (List<PlayableMediaItem>, Int) -> Unit,
     onGoToFetch: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var confirmBulkDelete by remember { mutableStateOf(false) }
+
+    val exitSelection = {
+        selectionMode = false
+        selectedIds = emptySet()
+    }
+
+    BackHandler(enabled = selectionMode) {
+        exitSelection()
+    }
 
     val filteredItems = remember(items, filter, searchQuery) {
         items.filter { item ->
@@ -117,6 +148,7 @@ fun LibraryScreen(
             val matchesFilter = when (filter) {
                 LibraryFilter.ALL -> true
                 LibraryFilter.ACTIVE -> status.isActive
+                LibraryFilter.PAUSED -> status.isPaused
                 LibraryFilter.SAVED -> status == DownloadStatus.COMPLETED
                 LibraryFilter.CLI_QUEUE -> status == DownloadStatus.QUEUED_CLI
                 LibraryFilter.FAILED -> status == DownloadStatus.FAILED || status == DownloadStatus.CANCELLED
@@ -131,6 +163,23 @@ fun LibraryScreen(
 
     val selectedItem = remember(items, selectedItemId) {
         items.firstOrNull { it.id == selectedItemId }
+    }
+
+    val toggleSelected: (Long) -> Unit = { id ->
+        selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+        if (selectedIds.isEmpty()) selectionMode = false
+    }
+
+    val isItemWatched: (DownloadItemEntity) -> Boolean = remember(watchedKeys) {
+        { item ->
+            if (watchedKeys.isEmpty()) false
+            else {
+                val vid = UrlParserAndCommandBuilder.parseLink(item.canonicalUrl)?.videoId?.lowercase()
+                (vid != null && ("yt:$vid" in watchedKeys || vid in watchedKeys)) ||
+                    item.canonicalUrl.trim().trimEnd('/').lowercase() in watchedKeys ||
+                    item.url.trim().trimEnd('/').lowercase() in watchedKeys
+            }
+        }
     }
 
     val playableCompleted = remember(filteredItems, items) {
@@ -162,13 +211,45 @@ fun LibraryScreen(
                     filter = filter,
                     searchQuery = searchQuery,
                     selectedItemId = selectedItemId,
+                    selectionMode = selectionMode,
+                    selectedIds = selectedIds,
+                    isItemWatched = isItemWatched,
+                    onToggleSelectionMode = {
+                        if (selectionMode) exitSelection() else selectionMode = true
+                    },
+                    onSelectAllToggle = {
+                        val visibleIds = filteredItems.map { it.id }.toSet()
+                        selectedIds = if (visibleIds.isNotEmpty() && visibleIds.all { it in selectedIds }) {
+                            emptySet()
+                        } else {
+                            visibleIds
+                        }
+                    },
+                    onPauseSelected = {
+                        onPauseMultiple(selectedIds)
+                        exitSelection()
+                    },
+                    onResumeSelected = {
+                        onResumeMultiple(selectedIds)
+                        exitSelection()
+                    },
+                    onDeleteSelectedClick = { confirmBulkDelete = true },
                     onFilterChanged = onFilterChanged,
                     onSearchChanged = onSearchChanged,
-                    onItemClick = { onSelectDetail(it.id) },
+                    onItemClick = { item ->
+                        if (selectionMode) toggleSelected(item.id) else onSelectDetail(item.id)
+                    },
+                    onItemLongClick = { item ->
+                        selectionMode = true
+                        selectedIds = selectedIds + item.id
+                    },
+                    onPause = onPause,
+                    onResume = onResume,
                     onCancel = onCancel,
                     onRetry = onRetry,
                     onRetryFreeDirect = onRetryFreeDirect,
                     onCopyCommand = onCopyCommand,
+                    onToggleWatched = onToggleWatched,
                     onDelete = onDelete,
                     onPlayOffline = playItemOffline,
                     onGoToFetch = onGoToFetch,
@@ -188,6 +269,9 @@ fun LibraryScreen(
                         ItemDetailContent(
                             item = selectedItem,
                             serverHealth = serverHealth,
+                            isWatched = isItemWatched(selectedItem),
+                            onPause = { onPause(selectedItem.id) },
+                            onResume = { onResume(selectedItem) },
                             onCancel = { onCancel(selectedItem.id) },
                             onRetry = { onRetry(selectedItem) },
                             onRetryFreeDirect = { onRetryFreeDirect(selectedItem) },
@@ -196,6 +280,7 @@ fun LibraryScreen(
                             },
                             onSendToServer = { onSendToServer(selectedItem) },
                             onCopyCommand = onCopyCommand,
+                            onToggleWatched = { onToggleWatched(selectedItem) },
                             onOpenLocal = { playItemOffline(selectedItem) },
                             onOpenLocalExternal = {
                                 selectedItem.localUri?.let { uri ->
@@ -236,13 +321,45 @@ fun LibraryScreen(
                 filter = filter,
                 searchQuery = searchQuery,
                 selectedItemId = null,
+                selectionMode = selectionMode,
+                selectedIds = selectedIds,
+                isItemWatched = isItemWatched,
+                onToggleSelectionMode = {
+                    if (selectionMode) exitSelection() else selectionMode = true
+                },
+                onSelectAllToggle = {
+                    val visibleIds = filteredItems.map { it.id }.toSet()
+                    selectedIds = if (visibleIds.isNotEmpty() && visibleIds.all { it in selectedIds }) {
+                        emptySet()
+                    } else {
+                        visibleIds
+                    }
+                },
+                onPauseSelected = {
+                    onPauseMultiple(selectedIds)
+                    exitSelection()
+                },
+                onResumeSelected = {
+                    onResumeMultiple(selectedIds)
+                    exitSelection()
+                },
+                onDeleteSelectedClick = { confirmBulkDelete = true },
                 onFilterChanged = onFilterChanged,
                 onSearchChanged = onSearchChanged,
-                onItemClick = { onSelectDetail(it.id) },
+                onItemClick = { item ->
+                    if (selectionMode) toggleSelected(item.id) else onSelectDetail(item.id)
+                },
+                onItemLongClick = { item ->
+                    selectionMode = true
+                    selectedIds = selectedIds + item.id
+                },
+                onPause = onPause,
+                onResume = onResume,
                 onCancel = onCancel,
                 onRetry = onRetry,
                 onRetryFreeDirect = onRetryFreeDirect,
                 onCopyCommand = onCopyCommand,
+                onToggleWatched = onToggleWatched,
                 onDelete = onDelete,
                 onPlayOffline = playItemOffline,
                 onGoToFetch = onGoToFetch,
@@ -257,6 +374,9 @@ fun LibraryScreen(
                     ItemDetailContent(
                         item = selectedItem,
                         serverHealth = serverHealth,
+                        isWatched = isItemWatched(selectedItem),
+                        onPause = { onPause(selectedItem.id) },
+                        onResume = { onResume(selectedItem) },
                         onCancel = { onCancel(selectedItem.id) },
                         onRetry = { onRetry(selectedItem) },
                         onRetryFreeDirect = { onRetryFreeDirect(selectedItem) },
@@ -265,6 +385,7 @@ fun LibraryScreen(
                         },
                         onSendToServer = { onSendToServer(selectedItem) },
                         onCopyCommand = onCopyCommand,
+                        onToggleWatched = { onToggleWatched(selectedItem) },
                         onOpenLocal = {
                             onSelectDetail(null)
                             playItemOffline(selectedItem)
@@ -291,6 +412,29 @@ fun LibraryScreen(
             }
         }
     }
+
+    if (confirmBulkDelete && selectedIds.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { confirmBulkDelete = false },
+            title = { Text("Delete ${selectedIds.size} item${if (selectedIds.size == 1) "" else "s"}?") },
+            text = { Text("This removes the selected entries from your library and cancels any active transfers.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteMultiple(selectedIds)
+                        confirmBulkDelete = false
+                        exitSelection()
+                    },
+                    modifier = Modifier.testTag("confirm_library_bulk_delete_button")
+                ) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmBulkDelete = false }) { Text("Cancel") }
+            }
+        )
+    }
 }
 
 @Composable
@@ -300,13 +444,25 @@ private fun LibraryListPane(
     filter: LibraryFilter,
     searchQuery: String,
     selectedItemId: Long?,
+    selectionMode: Boolean,
+    selectedIds: Set<Long>,
+    isItemWatched: (DownloadItemEntity) -> Boolean,
+    onToggleSelectionMode: () -> Unit,
+    onSelectAllToggle: () -> Unit,
+    onPauseSelected: () -> Unit,
+    onResumeSelected: () -> Unit,
+    onDeleteSelectedClick: () -> Unit,
     onFilterChanged: (LibraryFilter) -> Unit,
     onSearchChanged: (String) -> Unit,
     onItemClick: (DownloadItemEntity) -> Unit,
+    onItemLongClick: (DownloadItemEntity) -> Unit,
+    onPause: (Long) -> Unit,
+    onResume: (DownloadItemEntity) -> Unit,
     onCancel: (Long) -> Unit,
     onRetry: (DownloadItemEntity) -> Unit,
     onRetryFreeDirect: (DownloadItemEntity) -> Unit,
     onCopyCommand: (String) -> Unit,
+    onToggleWatched: (DownloadItemEntity) -> Unit,
     onDelete: (Long) -> Unit,
     onPlayOffline: (DownloadItemEntity) -> Unit,
     onGoToFetch: () -> Unit,
@@ -324,13 +480,88 @@ private fun LibraryListPane(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text("Library", style = MaterialTheme.typography.headlineLarge)
                 Text(
                     text = if (totalCount == 0) "No items yet" else "$totalCount saved in queue & history",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+            if (filteredItems.isNotEmpty() || selectionMode) {
+                IconButton(
+                    onClick = onToggleSelectionMode,
+                    modifier = Modifier.testTag("library_select_mode_button")
+                ) {
+                    Icon(
+                        imageVector = if (selectionMode) Icons.Rounded.Close else Icons.Rounded.CheckBox,
+                        contentDescription = if (selectionMode) "Exit selection" else "Select multiple"
+                    )
+                }
+            }
+        }
+
+        if (selectionMode) {
+            val allVisibleSelected = filteredItems.isNotEmpty() && filteredItems.all { it.id in selectedIds }
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("library_selection_bar")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "${selectedIds.size} selected",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(start = 4.dp)
+                        )
+                        TextButton(
+                            onClick = onSelectAllToggle,
+                            modifier = Modifier.testTag("library_select_all_button")
+                        ) {
+                            Text(if (allVisibleSelected) "None" else "All")
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = onPauseSelected,
+                            enabled = selectedIds.isNotEmpty(),
+                            modifier = Modifier.testTag("library_bulk_pause_button")
+                        ) {
+                            Icon(Icons.Rounded.Pause, contentDescription = "Pause selected")
+                        }
+                        IconButton(
+                            onClick = onResumeSelected,
+                            enabled = selectedIds.isNotEmpty(),
+                            modifier = Modifier.testTag("library_bulk_resume_button")
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = "Resume selected")
+                        }
+                        IconButton(
+                            onClick = onDeleteSelectedClick,
+                            enabled = selectedIds.isNotEmpty(),
+                            modifier = Modifier.testTag("library_bulk_delete_button")
+                        ) {
+                            Icon(
+                                Icons.Rounded.DeleteOutline,
+                                contentDescription = "Delete selected",
+                                tint = if (selectedIds.isNotEmpty()) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -388,14 +619,20 @@ private fun LibraryListPane(
                 items(filteredItems, key = { it.id }) { item ->
                     LibraryItemCard(
                         item = item,
-                        isSelected = item.id == selectedItemId,
+                        isSelected = if (selectionMode) item.id in selectedIds else item.id == selectedItemId,
+                        selectionMode = selectionMode,
+                        isWatched = isItemWatched(item),
                         onClick = { onItemClick(item) },
+                        onLongClick = { onItemLongClick(item) },
+                        onPause = { onPause(item.id) },
+                        onResume = { onResume(item) },
                         onCancel = { onCancel(item.id) },
                         onRetry = { onRetry(item) },
                         onRetryFreeDirect = { onRetryFreeDirect(item) },
                         onCopyCommand = {
                             if (item.generatedCommand.isNotBlank()) onCopyCommand(item.generatedCommand)
                         },
+                        onToggleWatched = { onToggleWatched(item) },
                         onPlayOffline = { onPlayOffline(item) },
                         onDelete = { onDelete(item.id) }
                     )
@@ -405,15 +642,22 @@ private fun LibraryListPane(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun LibraryItemCard(
     item: DownloadItemEntity,
     isSelected: Boolean,
+    selectionMode: Boolean,
+    isWatched: Boolean,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
     onCancel: () -> Unit,
     onRetry: () -> Unit,
     onRetryFreeDirect: () -> Unit,
     onCopyCommand: () -> Unit,
+    onToggleWatched: () -> Unit,
     onPlayOffline: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -439,7 +683,7 @@ private fun LibraryItemCard(
         ),
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .testTag("library_item_card_${item.id}")
     ) {
         Column(
@@ -447,13 +691,20 @@ private fun LibraryItemCard(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                if (selectionMode) {
+                    Checkbox(
+                        checked = isSelected,
+                        onCheckedChange = { onClick() },
+                        modifier = Modifier.testTag("library_checkbox_${item.id}")
+                    )
+                }
                 MediaThumbnail(
                     thumbnailUrl = item.thumbnailUrl,
                     linkType = item.linkTypeEnum(),
-                    modifier = Modifier.size(width = 92.dp, height = 62.dp)
+                    modifier = Modifier.size(width = 88.dp, height = 60.dp)
                 )
                 Column(
                     modifier = Modifier.weight(1f),
@@ -477,7 +728,20 @@ private fun LibraryItemCard(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         DownloadStatusBadge(status = status)
-                        if (!item.providerUsed.isNullOrBlank()) {
+                        if (isWatched) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                shape = RoundedCornerShape(999.dp)
+                            ) {
+                                Text(
+                                    text = "Watched",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        } else if (!item.providerUsed.isNullOrBlank()) {
                             Surface(
                                 color = MaterialTheme.colorScheme.surfaceVariant,
                                 shape = RoundedCornerShape(999.dp)
@@ -495,44 +759,17 @@ private fun LibraryItemCard(
                 }
             }
 
-            if (status.isActive) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (item.progress > 0) {
-                        LinearProgressIndicator(
-                            progress = { animatedProgress },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(999.dp))
-                        )
-                    } else {
-                        LinearProgressIndicator(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(999.dp))
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        val byteText = if (item.downloadedBytes > 0L) {
-                            val total = if (item.totalBytes > 0L) " / ${UrlParserAndCommandBuilder.formatBytes(item.totalBytes)}" else ""
-                            "${UrlParserAndCommandBuilder.formatBytes(item.downloadedBytes)}$total"
-                        } else {
-                            status.label
-                        }
-                        Text(byteText, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        val speedText = UrlParserAndCommandBuilder.formatSpeed(item.speedBytesPerSec)
-                        Text(
-                            text = if (speedText.isNotBlank()) speedText else "${item.progress}%",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
+            if (status.isActive || status.isPaused) {
+                val displayProgress = (animatedProgress * 100f).toInt().coerceIn(0, 100)
+                DownloadProgressTelemetry(
+                    progress = if (item.progress > 0) displayProgress else 0,
+                    downloadedBytes = item.downloadedBytes,
+                    totalBytes = item.totalBytes,
+                    speedBytesPerSec = item.speedBytesPerSec,
+                    fallbackLabel = if (status.isPaused) (item.errorMessage ?: "Paused") else status.label,
+                    paused = status.isPaused,
+                    modifier = Modifier.testTag("library_progress_${item.id}")
+                )
             }
 
             if (!item.rotationLog.isNullOrBlank()) {
@@ -545,94 +782,129 @@ private fun LibraryItemCard(
                 )
             }
 
-            if (!item.errorMessage.isNullOrBlank() && (status == DownloadStatus.FAILED || status == DownloadStatus.CANCELLED)) {
+            if (!item.errorMessage.isNullOrBlank() && (status == DownloadStatus.FAILED || status == DownloadStatus.CANCELLED || status == DownloadStatus.PAUSED)) {
                 Text(
                     text = item.errorMessage,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
+                    color = if (status == DownloadStatus.PAUSED) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
                     maxLines = 3,
                     overflow = TextOverflow.Ellipsis
                 )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                when (status) {
-                    DownloadStatus.COMPLETED -> {
-                        if (!item.localUri.isNullOrBlank()) {
-                            IconButton(
-                                onClick = onPlayOffline,
-                                modifier = Modifier.testTag("open_item_${item.id}")
-                            ) {
-                                Icon(Icons.Rounded.PlayArrow, contentDescription = stringResource(R.string.cd_open_file))
-                            }
-                            IconButton(
-                                onClick = { AndroidIntentHelpers.shareLocalFile(context, item.localUri, item.mimeType, item.title) },
-                                modifier = Modifier.testTag("share_item_${item.id}")
-                            ) {
-                                Icon(Icons.Rounded.Share, contentDescription = stringResource(R.string.cd_share))
+            if (!selectionMode) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = onToggleWatched,
+                        modifier = Modifier.testTag("watched_toggle_item_${item.id}")
+                    ) {
+                        Icon(
+                            imageVector = if (isWatched) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                            contentDescription = if (isWatched) "Mark unwatched" else "Mark watched",
+                            tint = if (isWatched) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    when (status) {
+                        DownloadStatus.COMPLETED -> {
+                            if (!item.localUri.isNullOrBlank()) {
+                                IconButton(
+                                    onClick = onPlayOffline,
+                                    modifier = Modifier.testTag("open_item_${item.id}")
+                                ) {
+                                    Icon(Icons.Rounded.PlayArrow, contentDescription = stringResource(R.string.cd_open_file))
+                                }
+                                IconButton(
+                                    onClick = { AndroidIntentHelpers.shareLocalFile(context, item.localUri, item.mimeType, item.title) },
+                                    modifier = Modifier.testTag("share_item_${item.id}")
+                                ) {
+                                    Icon(Icons.Rounded.Share, contentDescription = stringResource(R.string.cd_share))
+                                }
                             }
                         }
-                    }
-                    DownloadStatus.DOWNLOADING, DownloadStatus.PROCESSING, DownloadStatus.SUBMITTING -> {
-                        IconButton(
-                            onClick = onCancel,
-                            modifier = Modifier.testTag("cancel_item_${item.id}")
-                        ) {
-                            Icon(Icons.Rounded.Cancel, contentDescription = stringResource(R.string.cd_cancel))
+                        DownloadStatus.DOWNLOADING, DownloadStatus.PROCESSING, DownloadStatus.SUBMITTING -> {
+                            IconButton(
+                                onClick = onPause,
+                                modifier = Modifier.testTag("pause_item_${item.id}")
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Pause,
+                                    contentDescription = "Pause ${item.title}",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            IconButton(
+                                onClick = onCancel,
+                                modifier = Modifier.testTag("cancel_item_${item.id}")
+                            ) {
+                                Icon(Icons.Rounded.Cancel, contentDescription = stringResource(R.string.cd_cancel))
+                            }
                         }
-                    }
-                    DownloadStatus.FAILED, DownloadStatus.CANCELLED -> {
-                        val isYouTubeSingle = item.linkTypeEnum() == com.example.data.model.LinkType.YOUTUBE_VIDEO ||
-                            item.linkTypeEnum() == com.example.data.model.LinkType.YOUTUBE_SHORT
-                        if (isYouTubeSingle) {
+                        DownloadStatus.PAUSED -> {
                             FilledTonalButton(
-                                onClick = onRetryFreeDirect,
+                                onClick = onResume,
                                 modifier = Modifier
                                     .padding(end = 6.dp)
                                     .height(48.dp)
-                                    .testTag("free_direct_item_${item.id}")
+                                    .testTag("resume_item_${item.id}")
                             ) {
-                                Text("Free Direct", maxLines = 1)
+                                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Resume", maxLines = 1)
                             }
                         }
-                        OutlinedButton(
-                            onClick = { AndroidIntentHelpers.openFreeWebDownloader(context, item.canonicalUrl) },
-                            modifier = Modifier
-                                .padding(end = 4.dp)
-                                .height(48.dp)
-                                .testTag("free_web_item_${item.id}")
-                        ) {
-                            Text("Free Web", maxLines = 1)
+                        DownloadStatus.FAILED, DownloadStatus.CANCELLED -> {
+                            val isYouTubeSingle = item.linkTypeEnum() == LinkType.YOUTUBE_VIDEO ||
+                                item.linkTypeEnum() == LinkType.YOUTUBE_SHORT
+                            if (isYouTubeSingle) {
+                                FilledTonalButton(
+                                    onClick = onRetryFreeDirect,
+                                    modifier = Modifier
+                                        .padding(end = 6.dp)
+                                        .height(48.dp)
+                                        .testTag("free_direct_item_${item.id}")
+                                ) {
+                                    Text("Free Direct", maxLines = 1)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = { AndroidIntentHelpers.openFreeWebDownloader(context, item.canonicalUrl) },
+                                modifier = Modifier
+                                    .padding(end = 4.dp)
+                                    .height(48.dp)
+                                    .testTag("free_web_item_${item.id}")
+                            ) {
+                                Text("Free Web", maxLines = 1)
+                            }
+                            IconButton(
+                                onClick = onRetry,
+                                modifier = Modifier.testTag("retry_item_${item.id}")
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = stringResource(R.string.cd_retry))
+                            }
                         }
-                        IconButton(
-                            onClick = onRetry,
-                            modifier = Modifier.testTag("retry_item_${item.id}")
-                        ) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = stringResource(R.string.cd_retry))
+                        DownloadStatus.QUEUED_CLI -> {
+                            IconButton(
+                                onClick = onCopyCommand,
+                                modifier = Modifier.testTag("copy_cmd_item_${item.id}")
+                            ) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = stringResource(R.string.cd_copy))
+                            }
                         }
                     }
-                    DownloadStatus.QUEUED_CLI -> {
-                        IconButton(
-                            onClick = onCopyCommand,
-                            modifier = Modifier.testTag("copy_cmd_item_${item.id}")
-                        ) {
-                            Icon(Icons.Rounded.ContentCopy, contentDescription = stringResource(R.string.cd_copy))
-                        }
+                    IconButton(
+                        onClick = onDelete,
+                        modifier = Modifier.testTag("delete_item_${item.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = stringResource(R.string.cd_delete),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
-                }
-                IconButton(
-                    onClick = onDelete,
-                    modifier = Modifier.testTag("delete_item_${item.id}")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = stringResource(R.string.cd_delete),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
             }
         }
@@ -643,12 +915,16 @@ private fun LibraryItemCard(
 private fun ItemDetailContent(
     item: DownloadItemEntity,
     serverHealth: ServerHealth,
+    isWatched: Boolean,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
     onCancel: () -> Unit,
     onRetry: () -> Unit,
     onRetryFreeDirect: () -> Unit,
     onOpenFreeWeb: () -> Unit,
     onSendToServer: () -> Unit,
     onCopyCommand: (String) -> Unit,
+    onToggleWatched: () -> Unit,
     onOpenLocal: () -> Unit,
     onOpenLocalExternal: () -> Unit,
     onShareFile: () -> Unit,
@@ -757,15 +1033,77 @@ private fun ItemDetailContent(
                 }
             }
         } else if (status.isActive) {
-            OutlinedButton(
-                onClick = onCancel,
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("detail_progress_card")
+            ) {
+                DownloadProgressTelemetry(
+                    progress = item.progress,
+                    downloadedBytes = item.downloadedBytes,
+                    totalBytes = item.totalBytes,
+                    speedBytesPerSec = item.speedBytesPerSec,
+                    fallbackLabel = status.label,
+                    modifier = Modifier.padding(14.dp)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onPause,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("detail_pause_button")
+                ) {
+                    Icon(Icons.Rounded.Pause, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Pause")
+                }
+                OutlinedButton(
+                    onClick = onCancel,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("detail_cancel_button")
+                ) {
+                    Icon(Icons.Rounded.Cancel, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Cancel")
+                }
+            }
+        } else if (status.isPaused) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("detail_paused_progress_card")
+            ) {
+                DownloadProgressTelemetry(
+                    progress = item.progress,
+                    downloadedBytes = item.downloadedBytes,
+                    totalBytes = item.totalBytes,
+                    speedBytesPerSec = 0L,
+                    fallbackLabel = item.errorMessage ?: "Paused",
+                    paused = true,
+                    modifier = Modifier.padding(14.dp)
+                )
+            }
+            Button(
+                onClick = onResume,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(48.dp)
+                    .testTag("detail_resume_button")
             ) {
-                Icon(Icons.Rounded.Cancel, contentDescription = null)
+                Icon(Icons.Rounded.PlayArrow, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
-                Text("Cancel Download")
+                Text("Resume Download")
             }
         } else if (status == DownloadStatus.QUEUED_CLI && item.linkTypeEnum().isYouTube) {
             if (serverHealth.state == ServerHealthState.CONNECTED) {
@@ -852,6 +1190,18 @@ private fun ItemDetailContent(
                 Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("Open Link")
+            }
+            FilledTonalButton(
+                onClick = onToggleWatched,
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("detail_watched_toggle_button")
+            ) {
+                Icon(
+                    imageVector = if (isWatched) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                    contentDescription = if (isWatched) "Mark unwatched" else "Mark watched",
+                    modifier = Modifier.size(18.dp)
+                )
             }
             OutlinedButton(
                 onClick = onDelete,

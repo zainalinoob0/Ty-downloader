@@ -43,6 +43,7 @@ import java.util.UUID
 enum class LibraryFilter(val label: String) {
     ALL("All"),
     ACTIVE("Active"),
+    PAUSED("Paused"),
     SAVED("Saved"),
     CLI_QUEUE("CLI Queue"),
     FAILED("Failed")
@@ -72,6 +73,8 @@ sealed interface UiEvent {
     data class CopyText(val label: String, val text: String) : UiEvent
     data object SwitchToLibrary : UiEvent
     data object SwitchToFetch : UiEvent
+    data object SwitchToFiles : UiEvent
+    data object SwitchToServer : UiEvent
 }
 
 class ClipFetchViewModel(
@@ -135,6 +138,16 @@ class ClipFetchViewModel(
     private val _isCheckingAllProviders = MutableStateFlow(false)
     val isCheckingAllProviders: StateFlow<Boolean> = _isCheckingAllProviders.asStateFlow()
 
+    val watchedVideoKeys: StateFlow<Set<String>> = repository.watchedVideoKeysFlow
+        .catch { emit(emptySet()) }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = emptySet()
+        )
+
+    val currentlyWatchingKeys: StateFlow<Set<String>> = repository.currentlyWatchingKeysFlow
+
     private val _playerState = MutableStateFlow<Pair<List<PlayableMediaItem>, Int>?>(null)
     val playerState: StateFlow<Pair<List<PlayableMediaItem>, Int>?> = _playerState.asStateFlow()
 
@@ -151,6 +164,62 @@ class ClipFetchViewModel(
 
     fun closePlayer() {
         _playerState.value = null
+        repository.setCurrentlyWatchingKeys(emptySet())
+    }
+
+    fun onWatchingPlayerItemChanged(item: PlayableMediaItem?) {
+        if (item == null) {
+            repository.setCurrentlyWatchingKeys(emptySet())
+            return
+        }
+        val keys = resolveWatchKeysForPlayable(item)
+        repository.setCurrentlyWatchingKeys(keys)
+    }
+
+    fun onPlayerItemMarkedWatched(item: PlayableMediaItem) {
+        viewModelScope.launch {
+            resolveWatchKeysForPlayable(item).forEach { key ->
+                repository.markWatched(key)
+            }
+        }
+    }
+
+    private fun resolveWatchKeysForPlayable(item: PlayableMediaItem): Set<String> {
+        val libId = item.id.removePrefix("lib_").toLongOrNull()
+        val matched = if (item.id.startsWith("lib_") && libId != null) {
+            libraryItems.value.firstOrNull { it.id == libId }
+        } else {
+            libraryItems.value.firstOrNull { !it.localUri.isNullOrBlank() && it.localUri == item.uri }
+        }
+        return buildSet {
+            add(item.uri)
+            if (matched != null) {
+                add(matched.canonicalUrl)
+                add(matched.url)
+            }
+        }
+    }
+
+    fun toggleWatched(item: DownloadItemEntity) {
+        viewModelScope.launch {
+            val currentlyWatched = repository.isVideoWatched(item.canonicalUrl) || repository.isVideoWatched(item.url)
+            if (currentlyWatched) {
+                repository.unmarkWatched(item.canonicalUrl)
+                repository.unmarkWatched(item.url)
+                _events.emit(UiEvent.ShowMessage("Marked unwatched"))
+            } else {
+                repository.markWatched(item.canonicalUrl)
+                repository.markWatched(item.url)
+                _events.emit(UiEvent.ShowMessage("Marked watched — won't re-download"))
+            }
+        }
+    }
+
+    fun clearWatchedVideos() {
+        viewModelScope.launch {
+            repository.clearWatchedVideos()
+            _events.emit(UiEvent.ShowMessage("Cleared watched video list"))
+        }
     }
 
     init {
@@ -172,6 +241,102 @@ class ClipFetchViewModel(
             }
             refreshDownloadedFolder()
         }
+        viewModelScope.launch {
+            localApiServer.uiCommands.collect { cmd ->
+                handleRemoteUiCommand(cmd)
+            }
+        }
+    }
+
+    private suspend fun handleRemoteUiCommand(cmd: LocalApiServer.RemoteUiCommand) {
+        when (cmd) {
+            is LocalApiServer.RemoteUiCommand.NavigateTab -> {
+                when (cmd.tab.lowercase()) {
+                    "fetch" -> _events.emit(UiEvent.SwitchToFetch)
+                    "library", "queue" -> _events.emit(UiEvent.SwitchToLibrary)
+                    "files", "downloads", "folder" -> {
+                        refreshDownloadedFolder()
+                        _events.emit(UiEvent.SwitchToFiles)
+                    }
+                    "server", "api", "settings" -> _events.emit(UiEvent.SwitchToServer)
+                }
+            }
+            is LocalApiServer.RemoteUiCommand.PlayOffline -> {
+                val items = repository.itemsFlow.first()
+                val completed = items.filter { it.statusEnum() == DownloadStatus.COMPLETED && !it.localUri.isNullOrBlank() }
+                val files = repository.scanDownloadedFolder()
+                val playable = when {
+                    cmd.jobId != null -> {
+                        val target = completed.firstOrNull { it.id == cmd.jobId }
+                        val list = completed.map { it.toRemotePlayable() }
+                        val idx = completed.indexOfFirst { it.id == cmd.jobId }
+                        if (target != null && idx >= 0) list to idx else null
+                    }
+                    !cmd.fileName.isNullOrBlank() -> {
+                        val idx = files.indexOfFirst { it.displayName.equals(cmd.fileName, ignoreCase = true) || it.displayName.contains(cmd.fileName, ignoreCase = true) }
+                        if (idx >= 0) {
+                            files.map { f ->
+                                PlayableMediaItem(
+                                    id = "file_${f.id}",
+                                    title = f.displayName,
+                                    subtitle = "${f.extension} · ${UrlParserAndCommandBuilder.formatBytes(f.sizeBytes)}",
+                                    uri = f.uri,
+                                    mimeType = f.mimeType,
+                                    isShort = f.displayName.contains("short", ignoreCase = true),
+                                    isAudio = f.isAudio,
+                                    sizeBytes = f.sizeBytes
+                                )
+                            } to idx
+                        } else {
+                            null
+                        }
+                    }
+                    completed.isNotEmpty() -> completed.map { it.toRemotePlayable() } to 0
+                    files.isNotEmpty() -> files.map { f ->
+                        PlayableMediaItem(
+                            id = "file_${f.id}",
+                            title = f.displayName,
+                            subtitle = "${f.extension} · ${UrlParserAndCommandBuilder.formatBytes(f.sizeBytes)}",
+                            uri = f.uri,
+                            mimeType = f.mimeType,
+                            isShort = f.displayName.contains("short", ignoreCase = true),
+                            isAudio = f.isAudio,
+                            sizeBytes = f.sizeBytes
+                        )
+                    } to 0
+                    else -> null
+                }
+                if (playable != null) {
+                    openPlayer(playable.first, playable.second)
+                } else {
+                    _events.emit(UiEvent.ShowMessage("No matching offline media found to play"))
+                }
+            }
+            LocalApiServer.RemoteUiCommand.ClosePlayer -> closePlayer()
+            is LocalApiServer.RemoteUiCommand.LoadUrlInFetch -> {
+                _events.emit(UiEvent.SwitchToFetch)
+                onUrlChanged(cmd.url)
+                if (cmd.inspect) {
+                    inspectCurrentUrl(allowAutoDownload = false)
+                }
+            }
+            is LocalApiServer.RemoteUiCommand.Notify -> _events.emit(UiEvent.ShowMessage(cmd.message))
+        }
+    }
+
+    private fun DownloadItemEntity.toRemotePlayable(): PlayableMediaItem {
+        val isAudio = formatEnum() == DownloadFormat.MP3 || mimeType?.startsWith("audio/", ignoreCase = true) == true
+        return PlayableMediaItem(
+            id = "lib_$id",
+            title = title,
+            subtitle = "$author · ${formatEnum().extension.uppercase()}",
+            uri = localUri.orEmpty(),
+            mimeType = mimeType,
+            isShort = linkTypeEnum() == LinkType.YOUTUBE_SHORT,
+            isAudio = isAudio,
+            sizeBytes = totalBytes,
+            thumbnailUrl = thumbnailUrl
+        )
     }
 
     fun refreshDownloadedFolder() {
@@ -194,6 +359,20 @@ class ClipFetchViewModel(
             } else {
                 _events.emit(UiEvent.ShowMessage("Could not delete ${file.displayName}"))
             }
+        }
+    }
+
+    fun deleteDownloadedFiles(files: List<LocalDownloadedFile>) {
+        if (files.isEmpty()) return
+        viewModelScope.launch {
+            val count = repository.deleteDownloadedFiles(files)
+            _events.emit(
+                UiEvent.ShowMessage(
+                    if (count > 0) "Deleted $count file${if (count == 1) "" else "s"}"
+                    else "Could not delete selected files"
+                )
+            )
+            refreshDownloadedFolder()
         }
     }
 
@@ -285,22 +464,40 @@ class ClipFetchViewModel(
                     }
                     if (prefs.externalApiAutoStart) {
                         val opts = _fetchState.value.options
+                        if (prefs.skipWatchedVideos) {
+                            val skipReason = repository.watchedSkipReason(media.canonicalUrl, media.originalUrl)
+                            if (skipReason != null) {
+                                _events.emit(UiEvent.ShowMessage(skipReason))
+                                return@fold
+                            }
+                        }
                         if (prefs.skipDuplicateDownloads && isRapidDuplicateOrExisting(media.canonicalUrl, opts.format)) {
                             _events.emit(UiEvent.ShowMessage("Skipped duplicate — already downloading or saved"))
                             _events.emit(UiEvent.SwitchToLibrary)
                             return@fold
                         }
                         markAutoStarted(media.canonicalUrl, opts.format)
+                        val waitingForWifi = prefs.wifiOnlyDownloads && !repository.isOnWifiOrUnmetered()
                         val canFreeDirect = prefs.freeDirectEnabled && repository.supportsFreeDirect(media.canonicalUrl)
                         val hasUpstream = repository.hasEnabledLocalProvider() || prefs.companionServerUrl.isNotBlank() || canFreeDirect
                         when {
                             media.linkType.isDirectMedia -> {
                                 repository.startDirectDownload(media, opts)
-                                _events.emit(UiEvent.ShowMessage("Auto-started download — saving in app"))
+                                _events.emit(
+                                    UiEvent.ShowMessage(
+                                        if (waitingForWifi) "Queued — waiting for Wi-Fi"
+                                        else "Auto-started download — saving in app"
+                                    )
+                                )
                             }
                             hasUpstream -> {
                                 repository.startRoutedDownload(media, opts, prefs.companionServerUrl, prefs.apiToken)
-                                _events.emit(UiEvent.ShowMessage("Auto-started download from external app"))
+                                _events.emit(
+                                    UiEvent.ShowMessage(
+                                        if (waitingForWifi) "Queued — waiting for Wi-Fi"
+                                        else "Auto-started download from external app"
+                                    )
+                                )
                             }
                             else -> {
                                 repository.saveQueuedCliItem(media, opts)
@@ -349,22 +546,40 @@ class ClipFetchViewModel(
                     }
                     val prefs = repository.preferencesFlow.first()
                     if (allowAutoDownload && prefs.autoDownloadAfterSelect) {
+                        if (prefs.skipWatchedVideos) {
+                            val skipReason = repository.watchedSkipReason(media.canonicalUrl, media.originalUrl)
+                            if (skipReason != null) {
+                                _events.emit(UiEvent.ShowMessage(skipReason))
+                                return@fold
+                            }
+                        }
                         if (prefs.skipDuplicateDownloads && isRapidDuplicateOrExisting(media.canonicalUrl, updatedOptions.format)) {
                             _events.emit(UiEvent.ShowMessage("Already downloading or saved — duplicate skipped"))
                             return@fold
                         }
                         markAutoStarted(media.canonicalUrl, updatedOptions.format)
+                        val waitingForWifi = prefs.wifiOnlyDownloads && !repository.isOnWifiOrUnmetered()
                         val canFreeDirect = prefs.freeDirectEnabled && repository.supportsFreeDirect(media.canonicalUrl)
                         val hasUpstream = repository.hasEnabledLocalProvider() || prefs.companionServerUrl.isNotBlank() || canFreeDirect
                         when {
                             media.linkType.isDirectMedia -> {
                                 repository.startDirectDownload(media, updatedOptions)
-                                _events.emit(UiEvent.ShowMessage("Auto-started download — saving to Download/ClipFetch"))
+                                _events.emit(
+                                    UiEvent.ShowMessage(
+                                        if (waitingForWifi) "Queued — waiting for Wi-Fi"
+                                        else "Auto-started download — saving to Download/ClipFetch"
+                                    )
+                                )
                                 _events.emit(UiEvent.SwitchToLibrary)
                             }
                             hasUpstream -> {
                                 repository.startRoutedDownload(media, updatedOptions, prefs.companionServerUrl, prefs.apiToken)
-                                _events.emit(UiEvent.ShowMessage("Auto-started download in ClipFetch"))
+                                _events.emit(
+                                    UiEvent.ShowMessage(
+                                        if (waitingForWifi) "Queued — waiting for Wi-Fi"
+                                        else "Auto-started download in ClipFetch"
+                                    )
+                                )
                                 _events.emit(UiEvent.SwitchToLibrary)
                             }
                             else -> {
@@ -460,8 +675,9 @@ class ClipFetchViewModel(
                 )
                 val skipped = (urls.size - count).coerceAtLeast(0)
                 val msg = when {
-                    count == 0 && skipped > 0 -> "All $skipped link(s) are already downloading or saved"
-                    skipped > 0 -> "Queued $count download(s) · skipped $skipped duplicate(s)"
+                    count == 0 && skipped > 0 -> "Skipped $skipped duplicate or watched link(s)"
+                    skipped > 0 -> "Queued $count download(s) · skipped $skipped"
+                    prefs.wifiOnlyDownloads && !repository.isOnWifiOrUnmetered() -> "Queued $count — waiting for Wi-Fi"
                     else -> "Queued $count bulk download(s)"
                 }
                 _events.emit(UiEvent.ShowMessage(msg))
@@ -495,11 +711,25 @@ class ClipFetchViewModel(
     fun startDirectDownload() {
         val media = (_fetchState.value.inspectState as? InspectUiState.Success)?.media ?: return
         val options = _fetchState.value.options
+        val prefs = preferences.value
         viewModelScope.launch {
+            if (prefs.skipWatchedVideos) {
+                val skipReason = repository.watchedSkipReason(media.canonicalUrl, media.originalUrl)
+                if (skipReason != null) {
+                    _events.emit(UiEvent.ShowMessage(skipReason))
+                    return@launch
+                }
+            }
             _fetchState.update { it.copy(isSubmittingAction = true) }
             try {
+                val waitingForWifi = prefs.wifiOnlyDownloads && !repository.isOnWifiOrUnmetered()
                 repository.startDirectDownload(media, options)
-                _events.emit(UiEvent.ShowMessage("Download started — saving to Download/ClipFetch"))
+                _events.emit(
+                    UiEvent.ShowMessage(
+                        if (waitingForWifi) "Queued — waiting for Wi-Fi"
+                        else "Download started — saving to Download/ClipFetch"
+                    )
+                )
                 _events.emit(UiEvent.SwitchToLibrary)
             } finally {
                 _fetchState.update { it.copy(isSubmittingAction = false) }
@@ -526,8 +756,16 @@ class ClipFetchViewModel(
             return
         }
         viewModelScope.launch {
+            if (prefs.skipWatchedVideos) {
+                val skipReason = repository.watchedSkipReason(media.canonicalUrl, media.originalUrl)
+                if (skipReason != null) {
+                    _events.emit(UiEvent.ShowMessage(skipReason))
+                    return@launch
+                }
+            }
             _fetchState.update { it.copy(isSubmittingAction = true) }
             try {
+                val waitingForWifi = prefs.wifiOnlyDownloads && !repository.isOnWifiOrUnmetered()
                 repository.startRoutedDownload(
                     media = media,
                     options = options,
@@ -536,7 +774,12 @@ class ClipFetchViewModel(
                 )
                 val target = options.selectedProvider
                     ?: if (prefs.autoRotateOnFail) "auto-rotate pool" else "KeyCut"
-                _events.emit(UiEvent.ShowMessage("Queued via $target"))
+                _events.emit(
+                    UiEvent.ShowMessage(
+                        if (waitingForWifi) "Queued — waiting for Wi-Fi"
+                        else "Queued via $target"
+                    )
+                )
                 _events.emit(UiEvent.SwitchToLibrary)
             } finally {
                 _fetchState.update { it.copy(isSubmittingAction = false) }
@@ -571,6 +814,100 @@ class ClipFetchViewModel(
 
     fun selectDetailItem(itemId: Long?) {
         _selectedDetailItemId.value = itemId
+    }
+
+    fun pauseItem(itemId: Long) {
+        repository.pauseItem(itemId)
+        viewModelScope.launch {
+            _events.emit(UiEvent.ShowMessage("Download paused"))
+        }
+    }
+
+    fun pauseAllDownloads() {
+        viewModelScope.launch {
+            val count = repository.pauseAllActive()
+            _events.emit(
+                UiEvent.ShowMessage(
+                    if (count > 0) "Paused $count active download${if (count == 1) "" else "s"}"
+                    else "No active downloads to pause"
+                )
+            )
+        }
+    }
+
+    fun pauseItems(ids: Set<Long>) {
+        if (ids.isEmpty()) return
+        val activeIds = libraryItems.value
+            .filter { it.id in ids && it.statusEnum().isActive }
+            .map { it.id }
+        activeIds.forEach { repository.pauseItem(it) }
+        viewModelScope.launch {
+            _events.emit(
+                UiEvent.ShowMessage(
+                    if (activeIds.isNotEmpty()) "Paused ${activeIds.size} download${if (activeIds.size == 1) "" else "s"}"
+                    else "No active downloads selected"
+                )
+            )
+        }
+    }
+
+    fun resumeItem(item: DownloadItemEntity) {
+        val prefs = preferences.value
+        viewModelScope.launch {
+            val started = repository.resumeItem(item, prefs.companionServerUrl, prefs.apiToken)
+            _events.emit(
+                UiEvent.ShowMessage(
+                    if (started) "Resuming ${item.title}"
+                    else "Waiting for Wi-Fi to resume"
+                )
+            )
+        }
+    }
+
+    fun resumeAllPaused() {
+        val prefs = preferences.value
+        viewModelScope.launch {
+            if (prefs.wifiOnlyDownloads && !repository.isOnWifiOrUnmetered()) {
+                _events.emit(UiEvent.ShowMessage("Connect to Wi-Fi or turn off Wi-Fi only to resume"))
+                return@launch
+            }
+            val count = repository.resumeAllPaused(prefs.companionServerUrl, prefs.apiToken)
+            _events.emit(
+                UiEvent.ShowMessage(
+                    if (count > 0) "Resuming $count paused download${if (count == 1) "" else "s"}"
+                    else "No paused downloads to resume"
+                )
+            )
+        }
+    }
+
+    fun resumeItems(ids: Set<Long>) {
+        if (ids.isEmpty()) return
+        val prefs = preferences.value
+        viewModelScope.launch {
+            if (prefs.wifiOnlyDownloads && !repository.isOnWifiOrUnmetered()) {
+                _events.emit(UiEvent.ShowMessage("Connect to Wi-Fi or turn off Wi-Fi only to resume"))
+                return@launch
+            }
+            val candidates = libraryItems.value.filter {
+                it.id in ids && (it.statusEnum() == DownloadStatus.PAUSED ||
+                    it.statusEnum() == DownloadStatus.FAILED ||
+                    it.statusEnum() == DownloadStatus.CANCELLED)
+            }
+            candidates.forEach { item ->
+                if (item.statusEnum() == DownloadStatus.PAUSED) {
+                    repository.resumeItem(item, prefs.companionServerUrl, prefs.apiToken)
+                } else {
+                    repository.retryItem(item, prefs.companionServerUrl, prefs.apiToken)
+                }
+            }
+            _events.emit(
+                UiEvent.ShowMessage(
+                    if (candidates.isNotEmpty()) "Resumed ${candidates.size} item${if (candidates.size == 1) "" else "s"}"
+                    else "No paused or failed items selected"
+                )
+            )
+        }
     }
 
     fun cancelItem(itemId: Long) {
@@ -658,6 +995,17 @@ class ClipFetchViewModel(
             }
             repository.deleteItem(itemId)
             _events.emit(UiEvent.ShowMessage("Removed from library"))
+        }
+    }
+
+    fun deleteItems(ids: Set<Long>) {
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            if (_selectedDetailItemId.value in ids) {
+                _selectedDetailItemId.value = null
+            }
+            repository.deleteItems(ids)
+            _events.emit(UiEvent.ShowMessage("Deleted ${ids.size} item${if (ids.size == 1) "" else "s"}"))
         }
     }
 
@@ -984,6 +1332,30 @@ class ClipFetchViewModel(
                 UiEvent.ShowMessage(
                     if (enabled) "Duplicate auto-downloads will be skipped"
                     else "Duplicate downloads allowed"
+                )
+            )
+        }
+    }
+
+    fun saveSkipWatchedVideos(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.saveSkipWatchedVideos(enabled)
+            _events.emit(
+                UiEvent.ShowMessage(
+                    if (enabled) "Watching and watched videos will be skipped"
+                    else "Watching and watched videos allowed to download"
+                )
+            )
+        }
+    }
+
+    fun saveWifiOnlyDownloads(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.saveWifiOnlyDownloads(enabled)
+            _events.emit(
+                UiEvent.ShowMessage(
+                    if (enabled) "Downloads will wait for Wi-Fi"
+                    else "Downloads allowed on Wi-Fi or mobile data"
                 )
             )
         }

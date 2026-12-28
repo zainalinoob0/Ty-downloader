@@ -175,6 +175,7 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
     val serverHealth by viewModel.serverHealth.collectAsStateWithLifecycle()
     val checkingProviderIds by viewModel.checkingProviderIds.collectAsStateWithLifecycle()
     val isCheckingAllProviders by viewModel.isCheckingAllProviders.collectAsStateWithLifecycle()
+    val watchedKeys by viewModel.watchedVideoKeys.collectAsStateWithLifecycle()
     val playerState by viewModel.playerState.collectAsStateWithLifecycle()
 
     val backStackEntry by navController.currentBackStackEntryAsState()
@@ -210,6 +211,8 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
                 }
                 is UiEvent.SwitchToLibrary -> navigateTo(ClipFetchRoutes.LIBRARY)
                 is UiEvent.SwitchToFetch -> navigateTo(ClipFetchRoutes.FETCH)
+                is UiEvent.SwitchToFiles -> navigateTo(ClipFetchRoutes.FILES)
+                is UiEvent.SwitchToServer -> navigateTo(ClipFetchRoutes.SERVER)
             }
         }
     }
@@ -310,9 +313,17 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
                             onSaveBulkCli = viewModel::saveBulkCliAndCopy,
                             autoDownloadAfterSelect = preferences.autoDownloadAfterSelect,
                             skipDuplicateDownloads = preferences.skipDuplicateDownloads,
+                            skipWatchedVideos = preferences.skipWatchedVideos,
+                            wifiOnlyDownloads = preferences.wifiOnlyDownloads,
                             freeDirectEnabled = preferences.freeDirectEnabled,
                             onAutoDownloadChanged = viewModel::saveAutoDownloadAfterSelect,
                             onSkipDuplicatesChanged = viewModel::saveSkipDuplicateDownloads,
+                            onSkipWatchedChanged = viewModel::saveSkipWatchedVideos,
+                            onWifiOnlyChanged = viewModel::saveWifiOnlyDownloads,
+                            onPauseItem = viewModel::pauseItem,
+                            onPauseAll = viewModel::pauseAllDownloads,
+                            onResumeItem = viewModel::resumeItem,
+                            onResumeAllPaused = viewModel::resumeAllPaused,
                             onCancelItem = viewModel::cancelItem,
                             onCancelAll = viewModel::cancelAllDownloads,
                             onRetryItem = viewModel::retryItem,
@@ -329,15 +340,22 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
                             searchQuery = search,
                             selectedItemId = selectedDetailId,
                             serverHealth = serverHealth,
+                            watchedKeys = watchedKeys,
                             onFilterChanged = viewModel::setLibraryFilter,
                             onSearchChanged = viewModel::setLibrarySearch,
                             onSelectDetail = viewModel::selectDetailItem,
+                            onPause = viewModel::pauseItem,
+                            onResume = viewModel::resumeItem,
                             onCancel = viewModel::cancelItem,
                             onRetry = viewModel::retryItem,
                             onRetryFreeDirect = viewModel::retryItemFreeDirect,
                             onSendToServer = viewModel::sendQueuedItemToKeyCut,
                             onCopyCommand = { cmd -> viewModel.copyArbitraryText("KeyCut Command", cmd) },
+                            onToggleWatched = viewModel::toggleWatched,
                             onDelete = viewModel::deleteItem,
+                            onDeleteMultiple = viewModel::deleteItems,
+                            onPauseMultiple = viewModel::pauseItems,
+                            onResumeMultiple = viewModel::resumeItems,
                             onPlayOffline = viewModel::openPlayer,
                             onGoToFetch = { navigateTo(ClipFetchRoutes.FETCH) }
                         )
@@ -350,6 +368,7 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
                             isScanning = isScanningFolder,
                             onRefresh = viewModel::refreshDownloadedFolder,
                             onDeleteFile = viewModel::deleteDownloadedFile,
+                            onDeleteMultipleFiles = viewModel::deleteDownloadedFiles,
                             onPlayOffline = viewModel::openPlayer,
                             onGoToFetch = { navigateTo(ClipFetchRoutes.FETCH) }
                         )
@@ -396,6 +415,9 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
                             onAutoInspectOnShareChanged = viewModel::saveAutoInspectOnShare,
                             onAutoDownloadChanged = viewModel::saveAutoDownloadAfterSelect,
                             onSkipDuplicatesChanged = viewModel::saveSkipDuplicateDownloads,
+                            onSkipWatchedChanged = viewModel::saveSkipWatchedVideos,
+                            onWifiOnlyChanged = viewModel::saveWifiOnlyDownloads,
+                            onClearWatchedVideos = viewModel::clearWatchedVideos,
                             onThemeModeChanged = viewModel::saveThemeMode,
                             onClearHistory = viewModel::clearAllHistory
                         )
@@ -410,6 +432,8 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
                 playlist = playlist,
                 initialIndex = startIndex,
                 onClose = viewModel::closePlayer,
+                onWatchingItemChanged = viewModel::onWatchingPlayerItemChanged,
+                onItemMarkedWatched = viewModel::onPlayerItemMarkedWatched,
                 modifier = Modifier.fillMaxSize()
             )
         }

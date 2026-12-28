@@ -398,15 +398,26 @@ object UrlParserAndCommandBuilder {
         val base = serverUrl.trim().trimEnd('/').ifBlank { "http://127.0.0.1:8765" }
         val authHeader = if (apiToken.isNotBlank()) " \\\n  -H \"Authorization: Bearer $apiToken\"" else ""
         return """
-            # Check live app status & saved count:
-            curl "$base/api/v1/status"$authHeader
+            # Full status & all settings:
+            curl "$base/api/v1/settings"$authHeader
 
-            # Toggle auto-download or set default format/quality remotely:
+            # Update any setting (theme, format, quality, dedup, free_direct):
+            curl -X POST "$base/api/v1/settings"$authHeader \
+              -H "Content-Type: application/json" \
+              -d '{"default_quality":"1080","skip_duplicate_downloads":true,"theme_mode":"dark"}'
+
+            # Control in-app UI & offline player (navigate | play | close_player | load_url | notify):
+            curl -X POST "$base/api/v1/ui"$authHeader \
+              -H "Content-Type: application/json" \
+              -d '{"action":"play","latest":true}'
+
+            # Manage providers (GET/POST /providers, /{id}/toggle, /{id}/key, /{id}/check, /check_all):
+            curl -X POST "$base/api/v1/providers/check_all"$authHeader
+
+            # Delete a saved file or control queue (cancel_all | retry_failed | clear_history):
             curl -X POST "$base/api/v1/control"$authHeader \
               -H "Content-Type: application/json" \
-              -d '{"action":"set_auto_download","enabled":true}'
-
-            # Actions: cancel_all | retry_failed | clear_history | set_defaults
+              -d '{"action":"retry_failed"}'
         """.trimIndent()
     }
 
@@ -463,6 +474,50 @@ object UrlParserAndCommandBuilder {
     fun formatSpeed(bytesPerSec: Long): String {
         if (bytesPerSec <= 0L) return ""
         return "${formatBytes(bytesPerSec)}/s"
+    }
+
+    fun computeRemainingBytes(downloadedBytes: Long, totalBytes: Long): Long {
+        if (totalBytes <= 0L) return -1L
+        return (totalBytes - downloadedBytes.coerceAtLeast(0L)).coerceAtLeast(0L)
+    }
+
+    fun computeEtaSeconds(downloadedBytes: Long, totalBytes: Long, speedBytesPerSec: Long): Long {
+        if (totalBytes <= 0L || speedBytesPerSec <= 0L) return -1L
+        val remaining = computeRemainingBytes(downloadedBytes, totalBytes)
+        if (remaining <= 0L) return 0L
+        return (remaining + speedBytesPerSec - 1L) / speedBytesPerSec
+    }
+
+    fun formatEta(etaSeconds: Long): String {
+        if (etaSeconds < 0L) return ""
+        if (etaSeconds == 0L) return "<1s"
+        val hours = etaSeconds / 3600L
+        val minutes = (etaSeconds % 3600L) / 60L
+        val seconds = etaSeconds % 60L
+        return when {
+            hours > 0L -> String.format(Locale.US, "%dh %02dm", hours, minutes)
+            minutes > 0L -> String.format(Locale.US, "%dm %02ds", minutes, seconds)
+            else -> "${seconds}s"
+        }
+    }
+
+    /**
+     * Parses playback resume timestamps in shared video URLs (e.g., ?t=142, &t=1m30s, &time_continue=45, #t=2m).
+     * Returns seconds > 0 when the URL points into the middle of a video being watched, or 0 otherwise.
+     */
+    fun extractPlaybackTimestampSeconds(url: String): Int {
+        val raw = url.trim()
+        if (raw.isBlank()) return 0
+        val query = raw.substringAfter('?', "").substringBefore('#')
+        val fragment = raw.substringAfter('#', "")
+        val params = parseQueryParams(query) + parseQueryParams(fragment)
+        val rawValue = params["t"] ?: params["time_continue"] ?: params["start"] ?: return 0
+        val cleaned = rawValue.trim().lowercase(Locale.US)
+        cleaned.toIntOrNull()?.let { return it.coerceAtLeast(0) }
+        val h = Regex("(\\d+)h").find(cleaned)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        val m = Regex("(\\d+)m").find(cleaned)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        val s = Regex("(\\d+)s").find(cleaned)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        return (h * 3600 + m * 60 + s).coerceAtLeast(0)
     }
 
     private fun shellSingleQuote(value: String): String {

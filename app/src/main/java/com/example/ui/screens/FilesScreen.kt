@@ -1,8 +1,10 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,7 +29,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GridView
@@ -41,6 +45,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -88,6 +93,7 @@ fun FilesScreen(
     isScanning: Boolean,
     onRefresh: () -> Unit,
     onDeleteFile: (LocalDownloadedFile) -> Unit,
+    onDeleteMultipleFiles: (List<LocalDownloadedFile>) -> Unit,
     onPlayOffline: (List<PlayableMediaItem>, Int) -> Unit,
     onGoToFetch: () -> Unit,
     modifier: Modifier = Modifier
@@ -97,6 +103,18 @@ fun FilesScreen(
     var filter by remember { mutableStateOf(FolderFilter.ALL) }
     var gridMode by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<LocalDownloadedFile?>(null) }
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var confirmBulkDelete by remember { mutableStateOf(false) }
+
+    val exitSelection = {
+        selectionMode = false
+        selectedIds = emptySet()
+    }
+
+    BackHandler(enabled = selectionMode) {
+        exitSelection()
+    }
 
     val filtered = remember(files, search, filter) {
         files.filter { file ->
@@ -191,6 +209,19 @@ fun FilesScreen(
                     }
 
                     Row {
+                        if (filtered.isNotEmpty() || selectionMode) {
+                            IconButton(
+                                onClick = {
+                                    if (selectionMode) exitSelection() else selectionMode = true
+                                },
+                                modifier = Modifier.testTag("files_select_mode_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (selectionMode) Icons.Rounded.Close else Icons.Rounded.CheckBox,
+                                    contentDescription = if (selectionMode) "Exit selection" else "Select multiple"
+                                )
+                            }
+                        }
                         IconButton(
                             onClick = { gridMode = !gridMode },
                             modifier = Modifier.testTag("files_toggle_view_button")
@@ -210,6 +241,72 @@ fun FilesScreen(
                                 Icon(
                                     imageVector = Icons.Rounded.Refresh,
                                     contentDescription = stringResource(R.string.cd_refresh_folder)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (selectionMode) {
+                val allVisibleSelected = filtered.isNotEmpty() && filtered.all { it.id in selectedIds }
+                val selectedFiles = filtered.filter { it.id in selectedIds }
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("files_selection_bar")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "${selectedIds.size} selected",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(start = 4.dp)
+                            )
+                            TextButton(
+                                onClick = {
+                                    val visibleIds = filtered.map { it.id }.toSet()
+                                    selectedIds = if (allVisibleSelected) emptySet() else visibleIds
+                                },
+                                modifier = Modifier.testTag("files_select_all_button")
+                            ) {
+                                Text(if (allVisibleSelected) "None" else "All")
+                            }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = {
+                                    AndroidIntentHelpers.shareMultipleLocalFiles(
+                                        context,
+                                        selectedFiles.map { it.uri to it.mimeType }
+                                    )
+                                },
+                                enabled = selectedFiles.isNotEmpty(),
+                                modifier = Modifier.testTag("files_bulk_share_button")
+                            ) {
+                                Icon(Icons.Rounded.Share, contentDescription = "Share selected")
+                            }
+                            IconButton(
+                                onClick = { confirmBulkDelete = true },
+                                enabled = selectedFiles.isNotEmpty(),
+                                modifier = Modifier.testTag("files_bulk_delete_button")
+                            ) {
+                                Icon(
+                                    Icons.Rounded.DeleteOutline,
+                                    contentDescription = "Delete selected",
+                                    tint = if (selectedFiles.isNotEmpty()) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
@@ -307,9 +404,23 @@ fun FilesScreen(
                     modifier = Modifier.weight(1f)
                 ) {
                     itemsIndexed(filtered, key = { _, file -> file.id }) { index, file ->
+                        val isSelected = file.id in selectedIds
                         FileGridCard(
                             file = file,
-                            onPlay = { onPlayOffline(playableFiles, index) },
+                            selectionMode = selectionMode,
+                            isSelected = isSelected,
+                            onPlay = {
+                                if (selectionMode) {
+                                    selectedIds = if (isSelected) selectedIds - file.id else selectedIds + file.id
+                                    if (selectedIds.isEmpty()) selectionMode = false
+                                } else {
+                                    onPlayOffline(playableFiles, index)
+                                }
+                            },
+                            onLongClick = {
+                                selectionMode = true
+                                selectedIds = selectedIds + file.id
+                            },
                             onShare = { AndroidIntentHelpers.shareLocalFile(context, file.uri, file.mimeType, file.displayName) },
                             onDelete = { pendingDelete = file }
                         )
@@ -322,9 +433,23 @@ fun FilesScreen(
                     modifier = Modifier.weight(1f)
                 ) {
                     itemsIndexed(filtered, key = { _, file -> file.id }) { index, file ->
+                        val isSelected = file.id in selectedIds
                         FileListCard(
                             file = file,
-                            onPlay = { onPlayOffline(playableFiles, index) },
+                            selectionMode = selectionMode,
+                            isSelected = isSelected,
+                            onPlay = {
+                                if (selectionMode) {
+                                    selectedIds = if (isSelected) selectedIds - file.id else selectedIds + file.id
+                                    if (selectedIds.isEmpty()) selectionMode = false
+                                } else {
+                                    onPlayOffline(playableFiles, index)
+                                }
+                            },
+                            onLongClick = {
+                                selectionMode = true
+                                selectedIds = selectedIds + file.id
+                            },
                             onShare = { AndroidIntentHelpers.shareLocalFile(context, file.uri, file.mimeType, file.displayName) },
                             onDelete = { pendingDelete = file }
                         )
@@ -354,12 +479,40 @@ fun FilesScreen(
             }
         )
     }
+
+    if (confirmBulkDelete && selectedIds.isNotEmpty()) {
+        val selectedFiles = files.filter { it.id in selectedIds }
+        AlertDialog(
+            onDismissRequest = { confirmBulkDelete = false },
+            title = { Text("Delete ${selectedFiles.size} file${if (selectedFiles.size == 1) "" else "s"}?") },
+            text = { Text("Remove the selected files permanently from $folderPath?") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteMultipleFiles(selectedFiles)
+                        confirmBulkDelete = false
+                        exitSelection()
+                    },
+                    modifier = Modifier.testTag("confirm_files_bulk_delete_button")
+                ) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmBulkDelete = false }) { Text("Cancel") }
+            }
+        )
+    }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FileListCard(
     file: LocalDownloadedFile,
+    selectionMode: Boolean,
+    isSelected: Boolean,
     onPlay: () -> Unit,
+    onLongClick: () -> Unit,
     onShare: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -369,19 +522,33 @@ private fun FileListCard(
 
     Card(
         shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+            else MaterialTheme.colorScheme.surface
+        ),
+        border = BorderStroke(
+            width = if (isSelected) 1.5.dp else 1.dp,
+            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+        ),
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onPlay)
+            .combinedClickable(onClick = onPlay, onLongClick = onLongClick)
+            .testTag("file_list_card_${file.id}")
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            if (selectionMode) {
+                Checkbox(
+                    checked = isSelected,
+                    onCheckedChange = { onPlay() },
+                    modifier = Modifier.testTag("file_list_checkbox_${file.id}")
+                )
+            }
             Surface(
                 color = if (file.isAudio) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.primaryContainer,
                 shape = RoundedCornerShape(14.dp),
@@ -429,32 +596,45 @@ private fun FileListCard(
                     )
                 }
             }
-            Row {
-                IconButton(onClick = onShare) {
-                    Icon(Icons.Rounded.Share, contentDescription = stringResource(R.string.cd_share), modifier = Modifier.size(20.dp))
-                }
-                IconButton(onClick = onDelete) {
-                    Icon(Icons.Rounded.DeleteOutline, contentDescription = stringResource(R.string.cd_delete), modifier = Modifier.size(20.dp))
+            if (!selectionMode) {
+                Row {
+                    IconButton(onClick = onShare) {
+                        Icon(Icons.Rounded.Share, contentDescription = stringResource(R.string.cd_share), modifier = Modifier.size(20.dp))
+                    }
+                    IconButton(onClick = onDelete) {
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = stringResource(R.string.cd_delete), modifier = Modifier.size(20.dp))
+                    }
                 }
             }
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FileGridCard(
     file: LocalDownloadedFile,
+    selectionMode: Boolean,
+    isSelected: Boolean,
     onPlay: () -> Unit,
+    onLongClick: () -> Unit,
     onShare: () -> Unit,
     onDelete: () -> Unit
 ) {
     Card(
         shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+            else MaterialTheme.colorScheme.surface
+        ),
+        border = BorderStroke(
+            width = if (isSelected) 1.5.dp else 1.dp,
+            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+        ),
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onPlay)
+            .combinedClickable(onClick = onPlay, onLongClick = onLongClick)
+            .testTag("file_grid_card_${file.id}")
     ) {
         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Box(
@@ -474,6 +654,15 @@ private fun FileGridCard(
                     tint = if (file.isAudio) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onPrimaryContainer,
                     modifier = Modifier.size(32.dp)
                 )
+                if (selectionMode) {
+                    Checkbox(
+                        checked = isSelected,
+                        onCheckedChange = { onPlay() },
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .testTag("file_grid_checkbox_${file.id}")
+                    )
+                }
             }
             Text(
                 text = file.displayName,
@@ -494,11 +683,13 @@ private fun FileGridCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                IconButton(onClick = onShare) {
-                    Icon(Icons.Rounded.Share, contentDescription = stringResource(R.string.cd_share), modifier = Modifier.size(18.dp))
-                }
-                IconButton(onClick = onDelete) {
-                    Icon(Icons.Rounded.DeleteOutline, contentDescription = stringResource(R.string.cd_delete), modifier = Modifier.size(18.dp))
+                if (!selectionMode) {
+                    IconButton(onClick = onShare) {
+                        Icon(Icons.Rounded.Share, contentDescription = stringResource(R.string.cd_share), modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(onClick = onDelete) {
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = stringResource(R.string.cd_delete), modifier = Modifier.size(18.dp))
+                    }
                 }
             }
         }

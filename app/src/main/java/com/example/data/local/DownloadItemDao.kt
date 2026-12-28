@@ -121,6 +121,9 @@ interface DownloadItemDao {
     @Query("DELETE FROM download_items WHERE id = :id")
     suspend fun deleteById(id: Long)
 
+    @Query("DELETE FROM download_items WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<Long>)
+
     @Query("DELETE FROM download_items")
     suspend fun deleteAll()
 }

@@ -10,10 +10,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,6 +31,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.PauseCircle
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Sync
@@ -61,6 +64,7 @@ import com.example.data.model.DownloadStatus
 import com.example.data.model.LinkType
 import com.example.data.model.ServerHealth
 import com.example.data.model.ServerHealthState
+import com.example.domain.UrlParserAndCommandBuilder
 import com.example.ui.theme.JetBrainsMonoFontFamily
 
 object ClipFetchRoutes {
@@ -208,6 +212,11 @@ fun DownloadStatusBadge(status: DownloadStatus, modifier: Modifier = Modifier) {
             MaterialTheme.colorScheme.tertiaryContainer,
             MaterialTheme.colorScheme.onTertiaryContainer,
             Icons.Rounded.Terminal
+        )
+        DownloadStatus.PAUSED -> Triple(
+            MaterialTheme.colorScheme.surfaceContainerHighest,
+            MaterialTheme.colorScheme.onSurfaceVariant,
+            Icons.Rounded.PauseCircle
         )
         DownloadStatus.FAILED, DownloadStatus.CANCELLED -> Triple(
             MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
@@ -426,4 +435,177 @@ object AndroidIntentHelpers {
         }
         context.startActivity(Intent.createChooser(intent, "Share media"))
     }
+
+    fun shareMultipleLocalFiles(context: Context, items: List<Pair<String, String?>>) {
+        if (items.isEmpty()) return
+        if (items.size == 1) {
+            shareLocalFile(context, items.first().first, items.first().second, "Share media")
+            return
+        }
+        val uris = ArrayList<Uri>(items.map { Uri.parse(it.first) })
+        val mimes = items.mapNotNull { it.second?.substringBefore('/') }.distinct()
+        val resolvedType = if (mimes.size == 1) "${mimes.first()}/*" else "*/*"
+        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = resolvedType
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "Share ${items.size} files"))
+    }
 }
+
+@Composable
+fun DownloadProgressTelemetry(
+    progress: Int,
+    downloadedBytes: Long,
+    totalBytes: Long,
+    speedBytesPerSec: Long,
+    fallbackLabel: String,
+    compact: Boolean = false,
+    paused: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val computedPercent = when {
+        totalBytes > 0L && downloadedBytes > 0L ->
+            ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+        else -> progress.coerceIn(0, 100)
+    }
+    val remainingBytes = UrlParserAndCommandBuilder.computeRemainingBytes(downloadedBytes, totalBytes)
+    val etaSeconds = if (paused) -1L else UrlParserAndCommandBuilder.computeEtaSeconds(downloadedBytes, totalBytes, speedBytesPerSec)
+    val etaText = UrlParserAndCommandBuilder.formatEta(etaSeconds)
+    val speedText = if (paused) "" else UrlParserAndCommandBuilder.formatSpeed(speedBytesPerSec)
+    val hasDeterminate = totalBytes > 0L || computedPercent > 0
+    val indicatorColor = if (paused) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.secondary
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)
+    ) {
+        if (hasDeterminate || paused) {
+            androidx.compose.material3.LinearProgressIndicator(
+                progress = { computedPercent / 100f },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(if (compact) 5.dp else 7.dp)
+                    .clip(RoundedCornerShape(999.dp)),
+                color = indicatorColor,
+                trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+            )
+        } else {
+            androidx.compose.material3.LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(if (compact) 5.dp else 7.dp)
+                    .clip(RoundedCornerShape(999.dp)),
+                color = indicatorColor,
+                trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+            )
+        }
+
+        val sizeSummary = when {
+            downloadedBytes > 0L && totalBytes > 0L ->
+                "${UrlParserAndCommandBuilder.formatBytes(downloadedBytes)} / ${UrlParserAndCommandBuilder.formatBytes(totalBytes)}"
+            downloadedBytes > 0L ->
+                "${UrlParserAndCommandBuilder.formatBytes(downloadedBytes)} downloaded"
+            totalBytes > 0L ->
+                "0 B / ${UrlParserAndCommandBuilder.formatBytes(totalBytes)}"
+            else -> fallbackLabel
+        }
+
+        val remainingSummary = if (remainingBytes >= 0L) {
+            "${UrlParserAndCommandBuilder.formatBytes(remainingBytes)} left"
+        } else {
+            ""
+        }
+
+        if (compact) {
+            val compactRight = buildList {
+                if (hasDeterminate) add("$computedPercent%")
+                if (remainingSummary.isNotBlank()) add(remainingSummary)
+                if (speedText.isNotBlank()) add(speedText)
+                if (etaText.isNotBlank()) add("ETA $etaText")
+            }.joinToString(" · ")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = sizeSummary,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (compactRight.isNotBlank()) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = compactRight,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = sizeSummary,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (hasDeterminate) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "$computedPercent%",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.secondary,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            if (remainingSummary.isNotBlank() || speedText.isNotBlank() || etaText.isNotBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = remainingSummary.ifBlank { "Calculating remaining size..." },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val speedAndEta = buildList {
+                        if (speedText.isNotBlank()) add(speedText)
+                        if (etaText.isNotBlank()) add("ETA $etaText")
+                    }.joinToString(" · ")
+                    if (speedAndEta.isNotBlank()) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = speedAndEta,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+

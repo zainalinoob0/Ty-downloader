@@ -99,6 +99,8 @@ fun OfflineVideoPlayerOverlay(
     playlist: List<PlayableMediaItem>,
     initialIndex: Int,
     onClose: () -> Unit,
+    onWatchingItemChanged: ((PlayableMediaItem?) -> Unit)? = null,
+    onItemMarkedWatched: ((PlayableMediaItem) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     if (playlist.isEmpty()) {
@@ -127,6 +129,7 @@ fun OfflineVideoPlayerOverlay(
     var playerError by remember { mutableStateOf<String?>(null) }
     var isPortraitVideo by remember(currentItem.id) { mutableStateOf(currentItem.isShort) }
     var dragAccumulated by remember { mutableFloatStateOf(0f) }
+    var reportedWatchedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     val exoPlayer = remember(context) {
         ExoPlayer.Builder(context).build().apply {
@@ -146,8 +149,14 @@ fun OfflineVideoPlayerOverlay(
                 if (state == Player.STATE_READY) {
                     durationMs = exoPlayer.duration.coerceAtLeast(0L)
                     playerError = null
-                } else if (state == Player.STATE_ENDED && !isLooping && currentIndex < playlist.lastIndex) {
-                    currentIndex++
+                } else if (state == Player.STATE_ENDED) {
+                    if (currentItem.id !in reportedWatchedIds) {
+                        reportedWatchedIds = reportedWatchedIds + currentItem.id
+                        onItemMarkedWatched?.invoke(currentItem)
+                    }
+                    if (!isLooping && currentIndex < playlist.lastIndex) {
+                        currentIndex++
+                    }
                 }
             }
 
@@ -208,13 +217,27 @@ fun OfflineVideoPlayerOverlay(
         exoPlayer.setPlaybackSpeed(PlaybackSpeeds[speedIndex])
     }
 
-    // Poll playback position
-    LaunchedEffect(exoPlayer, isPlaying) {
+    // Track currently watching item & clear when player closes
+    DisposableEffect(currentItem.id) {
+        onWatchingItemChanged?.invoke(currentItem)
+        onDispose {
+            onWatchingItemChanged?.invoke(null)
+        }
+    }
+
+    // Poll playback position and auto-mark watched once >= 80% complete
+    LaunchedEffect(exoPlayer, isPlaying, currentItem.id) {
         while (true) {
             if (!isDraggingSlider) {
                 positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
                 val d = exoPlayer.duration
-                if (d > 0L) durationMs = d
+                if (d > 0L) {
+                    durationMs = d
+                    if (positionMs >= (d * 80L) / 100L && currentItem.id !in reportedWatchedIds) {
+                        reportedWatchedIds = reportedWatchedIds + currentItem.id
+                        onItemMarkedWatched?.invoke(currentItem)
+                    }
+                }
             }
             delay(250L)
         }

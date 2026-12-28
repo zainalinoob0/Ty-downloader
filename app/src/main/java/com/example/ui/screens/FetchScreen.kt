@@ -43,6 +43,8 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
@@ -103,6 +105,7 @@ import com.example.ui.FetchUiState
 import com.example.ui.InspectUiState
 import com.example.ui.components.AndroidIntentHelpers
 import com.example.ui.components.CodeSnippetBox
+import com.example.ui.components.DownloadProgressTelemetry
 import com.example.ui.components.DownloadStatusBadge
 import com.example.ui.components.LinkTypeBadge
 import com.example.ui.components.LocalBannerImage
@@ -143,9 +146,17 @@ fun FetchScreen(
     onSaveBulkCli: () -> Unit,
     autoDownloadAfterSelect: Boolean,
     skipDuplicateDownloads: Boolean,
+    skipWatchedVideos: Boolean,
+    wifiOnlyDownloads: Boolean,
     freeDirectEnabled: Boolean,
     onAutoDownloadChanged: (Boolean) -> Unit,
     onSkipDuplicatesChanged: (Boolean) -> Unit,
+    onSkipWatchedChanged: (Boolean) -> Unit,
+    onWifiOnlyChanged: (Boolean) -> Unit,
+    onPauseItem: (Long) -> Unit,
+    onPauseAll: () -> Unit,
+    onResumeItem: (DownloadItemEntity) -> Unit,
+    onResumeAllPaused: () -> Unit,
     onCancelItem: (Long) -> Unit,
     onCancelAll: () -> Unit,
     onRetryItem: (DownloadItemEntity) -> Unit,
@@ -168,6 +179,9 @@ fun FetchScreen(
     }
     val activeItems = remember(recentItems) {
         recentItems.filter { it.statusEnum().isActive }
+    }
+    val pausedItems = remember(recentItems) {
+        recentItems.filter { it.statusEnum().isPaused }
     }
     val failedCount = remember(recentItems) {
         recentItems.count { it.status == "FAILED" || it.status == "CANCELLED" }
@@ -239,7 +253,11 @@ fun FetchScreen(
                     autoDownloadAfterSelect = autoDownloadAfterSelect,
                     onAutoDownloadChanged = onAutoDownloadChanged,
                     skipDuplicateDownloads = skipDuplicateDownloads,
-                    onSkipDuplicatesChanged = onSkipDuplicatesChanged
+                    onSkipDuplicatesChanged = onSkipDuplicatesChanged,
+                    skipWatchedVideos = skipWatchedVideos,
+                    onSkipWatchedChanged = onSkipWatchedChanged,
+                    wifiOnlyDownloads = wifiOnlyDownloads,
+                    onWifiOnlyChanged = onWifiOnlyChanged
                 )
             }
 
@@ -326,10 +344,64 @@ fun FetchScreen(
                 item {
                     ActiveDownloadsControlCard(
                         activeItems = activeItems,
+                        onPauseItem = onPauseItem,
+                        onPauseAll = onPauseAll,
                         onCancelItem = onCancelItem,
                         onCancelAll = onCancelAll,
                         onOpenLibraryTab = onOpenLibraryTab
                     )
+                }
+            }
+
+            if (pausedItems.isNotEmpty()) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("paused_summary_card")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Pause,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "${pausedItems.size} paused${if (wifiOnlyDownloads) " · Wi-Fi only" else ""}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            FilledTonalButton(
+                                onClick = onResumeAllPaused,
+                                modifier = Modifier.testTag("resume_all_paused_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("Resume All")
+                            }
+                        }
+                    }
                 }
             }
 
@@ -375,6 +447,8 @@ fun FetchScreen(
                     RecentItemRow(
                         item = item,
                         onClick = onOpenLibraryTab,
+                        onPause = { onPauseItem(item.id) },
+                        onResume = { onResumeItem(item) },
                         onCancel = { onCancelItem(item.id) },
                         onRetry = { onRetryItem(item) }
                     )
@@ -499,7 +573,11 @@ private fun LinkInputCard(
     autoDownloadAfterSelect: Boolean,
     onAutoDownloadChanged: (Boolean) -> Unit,
     skipDuplicateDownloads: Boolean,
-    onSkipDuplicatesChanged: (Boolean) -> Unit
+    onSkipDuplicatesChanged: (Boolean) -> Unit,
+    skipWatchedVideos: Boolean,
+    onSkipWatchedChanged: (Boolean) -> Unit,
+    wifiOnlyDownloads: Boolean,
+    onWifiOnlyChanged: (Boolean) -> Unit
 ) {
     val isLoading = fetchState.inspectState is InspectUiState.Loading
     val detectedCount = fetchState.bulkUrlsDetected.size
@@ -632,6 +710,66 @@ private fun LinkInputCard(
                     checked = skipDuplicateDownloads,
                     onCheckedChange = onSkipDuplicatesChanged,
                     modifier = Modifier.testTag("skip_duplicates_switch")
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                    .clickable { onSkipWatchedChanged(!skipWatchedVideos) }
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Skip watching & watched videos",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    Text(
+                        text = if (skipWatchedVideos) "Blocks active playback, watched items, & ?t= links" else "Allows downloading watching or watched videos",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Switch(
+                    checked = skipWatchedVideos,
+                    onCheckedChange = onSkipWatchedChanged,
+                    modifier = Modifier.testTag("skip_watched_switch")
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                    .clickable { onWifiOnlyChanged(!wifiOnlyDownloads) }
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Wi-Fi only downloads",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    Text(
+                        text = if (wifiOnlyDownloads) "Waits for Wi-Fi or unmetered network" else "Downloads on Wi-Fi and mobile data",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Switch(
+                    checked = wifiOnlyDownloads,
+                    onCheckedChange = onWifiOnlyChanged,
+                    modifier = Modifier.testTag("wifi_only_switch")
                 )
             }
 
@@ -1394,6 +1532,8 @@ private fun OptionToggleRow(
 @Composable
 private fun ActiveDownloadsControlCard(
     activeItems: List<DownloadItemEntity>,
+    onPauseItem: (Long) -> Unit,
+    onPauseAll: () -> Unit,
     onCancelItem: (Long) -> Unit,
     onCancelAll: () -> Unit,
     onOpenLibraryTab: () -> Unit
@@ -1417,31 +1557,63 @@ private fun ActiveDownloadsControlCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(16.dp),
                         strokeWidth = 2.dp,
                         color = MaterialTheme.colorScheme.secondary
                     )
-                    Text(
-                        text = "Active Downloads (${activeItems.size})",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    Column {
+                        Text(
+                            text = "Active (${activeItems.size})",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val knownTotal = activeItems.filter { it.totalBytes > 0L }.sumOf { it.totalBytes }
+                        if (knownTotal > 0L) {
+                            val knownDone = activeItems.filter { it.totalBytes > 0L }.sumOf { it.downloadedBytes.coerceAtMost(it.totalBytes) }
+                            val aggPct = ((knownDone * 100L) / knownTotal).toInt().coerceIn(0, 100)
+                            val aggRem = UrlParserAndCommandBuilder.computeRemainingBytes(knownDone, knownTotal)
+                            Text(
+                                text = "$aggPct% · ${UrlParserAndCommandBuilder.formatBytes(aggRem)} left",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
-                TextButton(
-                    onClick = onCancelAll,
-                    modifier = Modifier.testTag("cancel_all_downloads_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Cancel,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text("Cancel All", color = MaterialTheme.colorScheme.error)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = onPauseAll,
+                        modifier = Modifier.testTag("pause_all_downloads_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Pause,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(3.dp))
+                        Text("Pause")
+                    }
+                    TextButton(
+                        onClick = onCancelAll,
+                        modifier = Modifier.testTag("cancel_all_downloads_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Cancel,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(3.dp))
+                        Text("Cancel", color = MaterialTheme.colorScheme.error)
+                    }
                 }
             }
 
@@ -1470,67 +1642,46 @@ private fun ActiveDownloadsControlCard(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            val detailText = buildString {
-                                append(item.providerUsed ?: item.statusEnum().label)
-                                if (item.downloadedBytes > 0L) {
-                                    append(" · ${UrlParserAndCommandBuilder.formatBytes(item.downloadedBytes)}")
-                                    if (item.totalBytes > 0L) {
-                                        append(" / ${UrlParserAndCommandBuilder.formatBytes(item.totalBytes)}")
-                                    }
-                                }
-                                if (item.speedBytesPerSec > 0L) {
-                                    append(" · ${UrlParserAndCommandBuilder.formatSpeed(item.speedBytesPerSec)}")
-                                }
-                            }
                             Text(
-                                text = detailText,
+                                text = item.providerUsed ?: item.statusEnum().label,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        if (item.progress > 0) {
-                            Text(
-                                text = "${item.progress}%",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.secondary,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 4.dp)
-                            )
-                        }
-                        IconButton(
-                            onClick = { onCancelItem(item.id) },
-                            modifier = Modifier.testTag("cancel_active_item_${item.id}")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Cancel,
-                                contentDescription = "Cancel ${item.title}",
-                                tint = MaterialTheme.colorScheme.error
-                            )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { onPauseItem(item.id) },
+                                modifier = Modifier.testTag("pause_active_item_${item.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Pause,
+                                    contentDescription = "Pause ${item.title}",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            IconButton(
+                                onClick = { onCancelItem(item.id) },
+                                modifier = Modifier.testTag("cancel_active_item_${item.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Cancel,
+                                    contentDescription = "Cancel ${item.title}",
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                            }
                         }
                     }
 
-                    if (item.progress > 0 || item.totalBytes > 0L) {
-                        LinearProgressIndicator(
-                            progress = { (item.progress.coerceIn(0, 100)) / 100f },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(999.dp)),
-                            color = MaterialTheme.colorScheme.secondary,
-                            trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                        )
-                    } else {
-                        LinearProgressIndicator(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(999.dp)),
-                            color = MaterialTheme.colorScheme.secondary,
-                            trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                        )
-                    }
+                    DownloadProgressTelemetry(
+                        progress = item.progress,
+                        downloadedBytes = item.downloadedBytes,
+                        totalBytes = item.totalBytes,
+                        speedBytesPerSec = item.speedBytesPerSec,
+                        fallbackLabel = item.statusEnum().label,
+                        modifier = Modifier.testTag("active_progress_${item.id}")
+                    )
                 }
             }
         }
@@ -1541,6 +1692,8 @@ private fun ActiveDownloadsControlCard(
 private fun RecentItemRow(
     item: DownloadItemEntity,
     onClick: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
     onCancel: () -> Unit,
     onRetry: () -> Unit
 ) {
@@ -1578,7 +1731,11 @@ private fun RecentItemRow(
                     ) {
                         DownloadStatusBadge(status = status)
                         Text(
-                            text = item.providerUsed ?: item.author,
+                            text = if (status.isPaused && !item.errorMessage.isNullOrBlank()) {
+                                item.errorMessage
+                            } else {
+                                item.providerUsed ?: item.author
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -1587,14 +1744,37 @@ private fun RecentItemRow(
                     }
                 }
                 if (status.isActive) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = onPause,
+                            modifier = Modifier.testTag("recent_pause_${item.id}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Pause,
+                                contentDescription = "Pause ${item.title}",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        IconButton(
+                            onClick = onCancel,
+                            modifier = Modifier.testTag("recent_cancel_${item.id}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Cancel,
+                                contentDescription = "Cancel ${item.title}",
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                } else if (status.isPaused) {
                     IconButton(
-                        onClick = onCancel,
-                        modifier = Modifier.testTag("recent_cancel_${item.id}")
+                        onClick = onResume,
+                        modifier = Modifier.testTag("recent_resume_${item.id}")
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Cancel,
-                            contentDescription = "Cancel ${item.title}",
-                            tint = MaterialTheme.colorScheme.error
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = "Resume ${item.title}",
+                            tint = MaterialTheme.colorScheme.secondary
                         )
                     }
                 } else if (status.name == "FAILED" || status.name == "CANCELLED") {
@@ -1610,23 +1790,17 @@ private fun RecentItemRow(
                     }
                 }
             }
-            if (status.isActive) {
-                if (item.progress > 0 || item.totalBytes > 0L) {
-                    LinearProgressIndicator(
-                        progress = { (item.progress.coerceIn(0, 100)) / 100f },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                    )
-                } else {
-                    LinearProgressIndicator(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                    )
-                }
+            if (status.isActive || status.isPaused) {
+                DownloadProgressTelemetry(
+                    progress = item.progress,
+                    downloadedBytes = item.downloadedBytes,
+                    totalBytes = item.totalBytes,
+                    speedBytesPerSec = item.speedBytesPerSec,
+                    fallbackLabel = if (status.isPaused) (item.errorMessage ?: "Paused") else status.label,
+                    compact = true,
+                    paused = status.isPaused,
+                    modifier = Modifier.testTag("recent_progress_${item.id}")
+                )
             }
         }
     }

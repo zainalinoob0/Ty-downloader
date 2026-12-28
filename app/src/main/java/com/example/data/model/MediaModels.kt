@@ -50,12 +50,16 @@ enum class DownloadStatus(val label: String) {
     SUBMITTING("Sending"),
     PROCESSING("Processing"),
     DOWNLOADING("Downloading"),
+    PAUSED("Paused"),
     COMPLETED("Saved"),
     FAILED("Failed"),
     CANCELLED("Cancelled");
 
     val isActive: Boolean
         get() = this == SUBMITTING || this == PROCESSING || this == DOWNLOADING
+
+    val isPaused: Boolean
+        get() = this == PAUSED
 }
 
 enum class ThemeMode(val label: String) {
@@ -153,6 +157,8 @@ data class AppPreferences(
     val localApiServerAllowLan: Boolean = false,
     val freeDirectEnabled: Boolean = true,
     val skipDuplicateDownloads: Boolean = true,
+    val skipWatchedVideos: Boolean = true,
+    val wifiOnlyDownloads: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM
 ) {
     companion object {

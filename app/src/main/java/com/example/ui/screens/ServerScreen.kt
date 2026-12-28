@@ -147,6 +147,9 @@ fun ServerScreen(
     onAutoInspectOnShareChanged: (Boolean) -> Unit,
     onAutoDownloadChanged: (Boolean) -> Unit,
     onSkipDuplicatesChanged: (Boolean) -> Unit,
+    onSkipWatchedChanged: (Boolean) -> Unit,
+    onWifiOnlyChanged: (Boolean) -> Unit,
+    onClearWatchedVideos: () -> Unit,
     onThemeModeChanged: (ThemeMode) -> Unit,
     onClearHistory: () -> Unit,
     modifier: Modifier = Modifier
@@ -412,7 +415,7 @@ fun ServerScreen(
                             ) {
                                 Text("Remote Control Endpoints", style = MaterialTheme.typography.labelMedium)
                                 Text(
-                                    text = "POST /api/v1/youtube  ·  POST /api/v1/download\nPOST /api/v1/control  ·  GET  /api/v1/status\nGET  /api/v1/jobs  ·  POST /api/v1/jobs/{id}/retry\nGET  /api/v1/files  ·  GET  /api/v1/files/{name}",
+                                    text = "POST /api/v1/youtube  ·  POST /api/v1/download\nPOST /api/v1/control  ·  POST|PATCH /api/v1/settings\nGET  /api/v1/status  ·  GET  /api/v1/watched\nGET  /api/v1/jobs  ·  /pause  ·  /resume  ·  /retry\nGET  /api/v1/files  ·  GET/DELETE /api/v1/files/{name}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -1112,8 +1115,23 @@ fun ServerScreen(
                         PrefsSwitchRow("Auto-inspect shared links", preferences.autoInspectOnShare, onAutoInspectOnShareChanged)
                         PrefsSwitchRow("Auto-download after select", preferences.autoDownloadAfterSelect, onAutoDownloadChanged)
                         PrefsSwitchRow("Skip duplicate auto-downloads", preferences.skipDuplicateDownloads, onSkipDuplicatesChanged)
+                        PrefsSwitchRow("Skip watching & watched videos", preferences.skipWatchedVideos, onSkipWatchedChanged)
+                        PrefsSwitchRow("Wi-Fi only downloads", preferences.wifiOnlyDownloads, onWifiOnlyChanged)
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        OutlinedButton(
+                            onClick = onClearWatchedVideos,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("clear_watched_button")
+                        ) {
+                            Icon(Icons.Rounded.DeleteSweep, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Clear Watched Video List")
+                        }
 
                         OutlinedButton(
                             onClick = { showClearDialog = true },

@@ -1,6 +1,7 @@
 package com.example.data
 
 import com.example.data.download.DownloadEngine
+import com.example.data.download.DownloadPausedException
 import com.example.data.local.CustomProviderDao
 import com.example.data.local.CustomProviderEntity
 import com.example.data.local.DownloadItemDao
@@ -31,6 +32,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
@@ -55,9 +59,15 @@ class DownloadRepository(
     val itemsFlow: Flow<List<DownloadItemEntity>> = dao.observeAll()
     val customProvidersFlow: Flow<List<CustomProviderEntity>> = providerDao.observeAll()
     val preferencesFlow: Flow<AppPreferences> = preferencesRepository.preferencesFlow
+    val watchedVideoKeysFlow: Flow<Set<String>> = preferencesRepository.watchedVideoKeysFlow
+
+    private val _currentlyWatchingKeys = MutableStateFlow<Set<String>>(emptySet())
+    val currentlyWatchingKeysFlow: StateFlow<Set<String>> = _currentlyWatchingKeys.asStateFlow()
 
     val folderDisplayPath: String
         get() = folderScanner.folderDisplayPath
+
+    fun isOnWifiOrUnmetered(): Boolean = downloadEngine.isOnWifiOrUnmetered()
 
     suspend fun scanDownloadedFolder(): List<LocalDownloadedFile> = folderScanner.scanFolder()
 
@@ -68,6 +78,88 @@ class DownloadRepository(
     suspend fun getLocalProvidersSnapshot(): List<CustomProviderEntity> = providerDao.getAll()
 
     suspend fun deleteDownloadedFile(file: LocalDownloadedFile): Boolean = folderScanner.deleteFile(file)
+
+    suspend fun deleteDownloadedFiles(files: List<LocalDownloadedFile>): Int {
+        var deleted = 0
+        files.forEach { file ->
+            if (folderScanner.deleteFile(file)) deleted++
+        }
+        return deleted
+    }
+
+    fun setCurrentlyWatchingKeys(keys: Set<String>) {
+        _currentlyWatchingKeys.value = keys.mapNotNull { canonicalWatchKey(it) }.toSet()
+    }
+
+    suspend fun markWatched(rawUrlOrKey: String) {
+        val key = canonicalWatchKey(rawUrlOrKey) ?: return
+        preferencesRepository.addWatchedVideoKey(key)
+        val vid = freeYouTubeExtractor.extractVideoId(rawUrlOrKey)
+        if (!vid.isNullOrBlank()) {
+            preferencesRepository.addWatchedVideoKey("yt:$vid".lowercase())
+        }
+    }
+
+    suspend fun unmarkWatched(rawUrlOrKey: String) {
+        val key = canonicalWatchKey(rawUrlOrKey) ?: return
+        preferencesRepository.removeWatchedVideoKey(key)
+        val vid = freeYouTubeExtractor.extractVideoId(rawUrlOrKey)
+        if (!vid.isNullOrBlank()) {
+            preferencesRepository.removeWatchedVideoKey("yt:$vid".lowercase())
+        }
+    }
+
+    suspend fun clearWatchedVideos() {
+        preferencesRepository.clearWatchedVideoKeys()
+    }
+
+    suspend fun isVideoWatched(url: String): Boolean {
+        val keys = watchedVideoKeysFlow.first()
+        return matchesWatchSet(url, keys)
+    }
+
+    fun isVideoCurrentlyWatching(url: String): Boolean {
+        return matchesWatchSet(url, _currentlyWatchingKeys.value)
+    }
+
+    /**
+     * Returns a human-readable skip reason when [url] is currently being watched,
+     * has already been watched, or carries a mid-video playback timestamp (?t=/&time_continue=).
+     * Returns null when the video is safe to download.
+     */
+    suspend fun watchedSkipReason(url: String, originalUrl: String = url): String? {
+        if (isVideoCurrentlyWatching(url) || isVideoCurrentlyWatching(originalUrl)) {
+            return "Skipped — video is currently being watched"
+        }
+        val watched = watchedVideoKeysFlow.first()
+        if (matchesWatchSet(url, watched) || matchesWatchSet(originalUrl, watched)) {
+            return "Skipped — video is already marked watched"
+        }
+        val ts = maxOf(
+            UrlParserAndCommandBuilder.extractPlaybackTimestampSeconds(url),
+            UrlParserAndCommandBuilder.extractPlaybackTimestampSeconds(originalUrl)
+        )
+        if (ts > 0) {
+            return "Skipped — link is from a video being watched (${UrlParserAndCommandBuilder.formatEta(ts.toLong())})"
+        }
+        return null
+    }
+
+    private fun canonicalWatchKey(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isBlank()) return null
+        val vid = freeYouTubeExtractor.extractVideoId(trimmed)
+        if (!vid.isNullOrBlank()) return "yt:${vid.lowercase()}"
+        return normalizeUrlForDedup(trimmed)
+    }
+
+    private fun matchesWatchSet(url: String, keys: Set<String>): Boolean {
+        if (keys.isEmpty()) return false
+        val vid = freeYouTubeExtractor.extractVideoId(url)?.lowercase()
+        if (vid != null && ("yt:$vid" in keys || vid in keys)) return true
+        val norm = normalizeUrlForDedup(url)
+        return norm in keys
+    }
 
     suspend fun inspectLink(url: String): Result<InspectedMedia> = mediaInspector.inspect(url)
 
@@ -117,6 +209,7 @@ class DownloadRepository(
             DownloadStatus.SUBMITTING.name,
             DownloadStatus.PROCESSING.name,
             DownloadStatus.DOWNLOADING.name,
+            DownloadStatus.PAUSED.name,
             DownloadStatus.QUEUED_CLI.name,
             DownloadStatus.COMPLETED.name
         )
@@ -228,6 +321,8 @@ class DownloadRepository(
     }
 
     suspend fun startDirectDownload(media: InspectedMedia, options: DownloadOptions): Long {
+        val prefs = preferencesRepository.preferencesFlow.first()
+        val waitingForWifi = prefs.wifiOnlyDownloads && !downloadEngine.isOnWifiOrUnmetered()
         val command = UrlParserAndCommandBuilder.buildKeyCutCliCommand(media.originalUrl, options)
         val id = dao.insert(
             DownloadItemEntity(
@@ -242,20 +337,23 @@ class DownloadRepository(
                 includeSubtitles = options.includeSubtitles,
                 embedThumbnail = options.embedThumbnail,
                 numberPlaylist = options.numberPlaylist,
-                status = DownloadStatus.DOWNLOADING.name,
+                status = if (waitingForWifi) DownloadStatus.PAUSED.name else DownloadStatus.DOWNLOADING.name,
                 totalBytes = media.contentLengthBytes,
                 mimeType = media.mimeType,
+                errorMessage = if (waitingForWifi) WIFI_PAUSED_MESSAGE else null,
                 generatedCommand = command,
                 providerUsed = "Direct"
             )
         )
-        launchDirectTransfer(
-            itemId = id,
-            downloadUrl = media.originalUrl,
-            baseName = media.fileNameSuggestion ?: media.title,
-            extension = options.format.extension,
-            providerLabel = "Direct"
-        )
+        if (!waitingForWifi) {
+            launchDirectTransfer(
+                itemId = id,
+                downloadUrl = media.originalUrl,
+                baseName = media.fileNameSuggestion ?: media.title,
+                extension = options.format.extension,
+                providerLabel = "Direct"
+            )
+        }
         return id
     }
 
@@ -265,6 +363,8 @@ class DownloadRepository(
         serverUrl: String,
         apiToken: String
     ): Long {
+        val prefs = preferencesRepository.preferencesFlow.first()
+        val waitingForWifi = prefs.wifiOnlyDownloads && !downloadEngine.isOnWifiOrUnmetered()
         val command = UrlParserAndCommandBuilder.buildKeyCutCliCommand(media.canonicalUrl, options)
         val id = dao.insert(
             DownloadItemEntity(
@@ -279,19 +379,22 @@ class DownloadRepository(
                 includeSubtitles = options.includeSubtitles,
                 embedThumbnail = options.embedThumbnail,
                 numberPlaylist = options.numberPlaylist,
-                status = DownloadStatus.PROCESSING.name,
+                status = if (waitingForWifi) DownloadStatus.PAUSED.name else DownloadStatus.PROCESSING.name,
+                errorMessage = if (waitingForWifi) WIFI_PAUSED_MESSAGE else null,
                 generatedCommand = command,
                 providerUsed = options.selectedProvider ?: "Auto Rotate"
             )
         )
-        launchRoutedTransfer(
-            itemId = id,
-            targetUrl = media.canonicalUrl,
-            fallbackName = media.fileNameSuggestion ?: media.title,
-            options = options,
-            serverUrl = serverUrl,
-            apiToken = apiToken
-        )
+        if (!waitingForWifi) {
+            launchRoutedTransfer(
+                itemId = id,
+                targetUrl = media.canonicalUrl,
+                fallbackName = media.fileNameSuggestion ?: media.title,
+                options = options,
+                serverUrl = serverUrl,
+                apiToken = apiToken
+            )
+        }
         return id
     }
 
@@ -312,6 +415,8 @@ class DownloadRepository(
         apiToken: String,
         skipDuplicates: Boolean = true
     ): List<Long> {
+        val prefs = preferencesRepository.preferencesFlow.first()
+        val waitingForWifi = prefs.wifiOnlyDownloads && !downloadEngine.isOnWifiOrUnmetered()
         val ids = mutableListOf<Long>()
         val seenInBatch = mutableSetOf<String>()
         for (raw in urls) {
@@ -324,12 +429,18 @@ class DownloadRepository(
             val batchKey = freeYouTubeExtractor.extractVideoId(resolvedUrl) ?: normalizeUrlForDedup(resolvedUrl)
             if (!seenInBatch.add(batchKey)) continue
             if (skipDuplicates && findDuplicateDownload(resolvedUrl, options.format) != null) continue
+            if (prefs.skipWatchedVideos && watchedSkipReason(resolvedUrl, raw) != null) continue
             val resolvedType = if (resolvedUrl.endsWith("/shorts", ignoreCase = true) && parsed.linkType == LinkType.YOUTUBE_CHANNEL) {
                 LinkType.YOUTUBE_CHANNEL_SHORTS
             } else {
                 parsed.linkType
             }
             val command = UrlParserAndCommandBuilder.buildKeyCutCliCommand(resolvedUrl, options)
+            val status = when {
+                waitingForWifi -> DownloadStatus.PAUSED.name
+                resolvedType.isDirectMedia -> DownloadStatus.DOWNLOADING.name
+                else -> DownloadStatus.PROCESSING.name
+            }
             val id = dao.insert(
                 DownloadItemEntity(
                     url = raw,
@@ -348,15 +459,18 @@ class DownloadRepository(
                     includeSubtitles = options.includeSubtitles,
                     embedThumbnail = options.embedThumbnail,
                     numberPlaylist = options.numberPlaylist,
-                    status = if (resolvedType.isDirectMedia) DownloadStatus.DOWNLOADING.name else DownloadStatus.PROCESSING.name,
+                    status = status,
+                    errorMessage = if (waitingForWifi) WIFI_PAUSED_MESSAGE else null,
                     generatedCommand = command,
                     providerUsed = options.selectedProvider ?: if (resolvedType.isDirectMedia) "Direct" else "Auto Rotate"
                 )
             )
-            if (resolvedType.isDirectMedia) {
-                launchDirectTransfer(id, raw, parsed.suggestedName, options.format.extension, "Direct")
-            } else {
-                launchRoutedTransfer(id, resolvedUrl, parsed.suggestedName, options, serverUrl, apiToken)
+            if (!waitingForWifi) {
+                if (resolvedType.isDirectMedia) {
+                    launchDirectTransfer(id, raw, parsed.suggestedName, options.format.extension, "Direct")
+                } else {
+                    launchRoutedTransfer(id, resolvedUrl, parsed.suggestedName, options, serverUrl, apiToken)
+                }
             }
             ids.add(id)
         }
@@ -419,6 +533,18 @@ class DownloadRepository(
         return activeIds.size
     }
 
+    suspend fun pauseAllActive(): Int {
+        val activeIds = runningJobs.keys.toList()
+        activeIds.forEach { pauseItem(it) }
+        return activeIds.size
+    }
+
+    suspend fun resumeAllPaused(serverUrl: String, apiToken: String): Int {
+        val paused = dao.getAllSnapshot().filter { it.status == DownloadStatus.PAUSED.name }
+        paused.forEach { resumeItem(it, serverUrl, apiToken) }
+        return paused.size
+    }
+
     suspend fun retryAllFailed(serverUrl: String, apiToken: String): Int {
         val failed = dao.observeAll().first().filter { item ->
             item.status == DownloadStatus.FAILED.name || item.status == DownloadStatus.CANCELLED.name
@@ -431,8 +557,47 @@ class DownloadRepository(
 
     suspend fun saveDefaultQuality(quality: VideoQuality) = preferencesRepository.saveDefaultQuality(quality)
 
+    suspend fun saveDefaultSubtitles(enabled: Boolean) = preferencesRepository.saveDefaultSubtitles(enabled)
+
+    suspend fun saveDefaultEmbedThumbnail(enabled: Boolean) = preferencesRepository.saveDefaultEmbedThumbnail(enabled)
+
+    suspend fun saveDefaultNumberPlaylist(enabled: Boolean) = preferencesRepository.saveDefaultNumberPlaylist(enabled)
+
+    suspend fun saveAutoInspectOnShare(enabled: Boolean) = preferencesRepository.saveAutoInspectOnShare(enabled)
+
+    suspend fun saveAutoRotateOnFail(enabled: Boolean) = preferencesRepository.saveAutoRotateOnFail(enabled)
+
+    suspend fun saveRotationCooldownSeconds(seconds: Int) = preferencesRepository.saveRotationCooldownSeconds(seconds)
+
+    suspend fun saveExternalApiEnabled(enabled: Boolean) = preferencesRepository.saveExternalApiEnabled(enabled)
+
+    suspend fun saveExternalApiAutoStart(enabled: Boolean) = preferencesRepository.saveExternalApiAutoStart(enabled)
+
+    suspend fun saveExternalApiKey(key: String) = preferencesRepository.saveExternalApiKey(key)
+
     suspend fun saveAutoDownloadAfterSelect(enabled: Boolean) =
         preferencesRepository.saveAutoDownloadAfterSelect(enabled)
+
+    suspend fun saveSkipDuplicateDownloads(enabled: Boolean) =
+        preferencesRepository.saveSkipDuplicateDownloads(enabled)
+
+    suspend fun saveSkipWatchedVideos(enabled: Boolean) =
+        preferencesRepository.saveSkipWatchedVideos(enabled)
+
+    suspend fun saveWifiOnlyDownloads(enabled: Boolean) =
+        preferencesRepository.saveWifiOnlyDownloads(enabled)
+
+    suspend fun saveFreeDirectEnabled(enabled: Boolean) =
+        preferencesRepository.saveFreeDirectEnabled(enabled)
+
+    suspend fun saveLocalApiServerPort(port: Int) =
+        preferencesRepository.saveLocalApiServerPort(port)
+
+    suspend fun saveLocalApiServerAllowLan(allowLan: Boolean) =
+        preferencesRepository.saveLocalApiServerAllowLan(allowLan)
+
+    suspend fun saveThemeMode(mode: com.example.data.model.ThemeMode) =
+        preferencesRepository.saveThemeMode(mode)
 
     suspend fun sendExistingToKeyCut(
         item: DownloadItemEntity,
@@ -531,8 +696,75 @@ class DownloadRepository(
         )
     }
 
+    fun pauseItem(itemId: Long) {
+        downloadEngine.pauseActiveCall(itemId)
+        runningJobs.remove(itemId)?.cancel()
+        scope.launch {
+            dao.updateStatus(
+                id = itemId,
+                status = DownloadStatus.PAUSED.name,
+                errorMessage = "Paused by user"
+            )
+        }
+    }
+
+    suspend fun resumeItem(item: DownloadItemEntity, serverUrl: String, apiToken: String): Boolean {
+        val prefs = preferencesRepository.preferencesFlow.first()
+        if (prefs.wifiOnlyDownloads && !downloadEngine.isOnWifiOrUnmetered()) {
+            dao.updateStatus(
+                id = item.id,
+                status = DownloadStatus.PAUSED.name,
+                errorMessage = WIFI_PAUSED_MESSAGE
+            )
+            return false
+        }
+        val linkType = LinkType.entries.firstOrNull { it.name == item.linkType } ?: LinkType.UNKNOWN
+        val options = DownloadOptions(
+            format = DownloadFormat.entries.firstOrNull { it.name == item.format } ?: DownloadFormat.MP4,
+            quality = VideoQuality.entries.firstOrNull { it.name == item.quality } ?: VideoQuality.BEST,
+            includeSubtitles = item.includeSubtitles,
+            embedThumbnail = item.embedThumbnail,
+            numberPlaylist = item.numberPlaylist
+        )
+        val preservedDownloaded = maxOf(item.downloadedBytes, downloadEngine.partialBytesFor(item.id))
+        val preservedProgress = if (item.totalBytes > 0L && preservedDownloaded > 0L) {
+            ((preservedDownloaded * 100L) / item.totalBytes).toInt().coerceIn(0, 99)
+        } else {
+            item.progress.coerceIn(0, 99)
+        }
+        dao.updateProgress(
+            id = item.id,
+            status = if (linkType.isDirectMedia) DownloadStatus.DOWNLOADING.name else DownloadStatus.PROCESSING.name,
+            progress = preservedProgress,
+            downloadedBytes = preservedDownloaded,
+            totalBytes = item.totalBytes,
+            speedBytesPerSec = 0L,
+            errorMessage = null
+        )
+        if (linkType.isDirectMedia) {
+            launchDirectTransfer(
+                itemId = item.id,
+                downloadUrl = item.url,
+                baseName = item.title,
+                extension = options.format.extension,
+                providerLabel = "Direct"
+            )
+        } else {
+            launchRoutedTransfer(
+                itemId = item.id,
+                targetUrl = item.canonicalUrl,
+                fallbackName = item.title,
+                options = options,
+                serverUrl = serverUrl,
+                apiToken = apiToken
+            )
+        }
+        return true
+    }
+
     fun cancelItem(itemId: Long) {
         downloadEngine.cancelActiveCall(itemId)
+        downloadEngine.deletePartialFile(itemId)
         runningJobs.remove(itemId)?.cancel()
         scope.launch {
             dao.updateStatus(
@@ -545,8 +777,19 @@ class DownloadRepository(
 
     suspend fun deleteItem(itemId: Long) {
         downloadEngine.cancelActiveCall(itemId)
+        downloadEngine.deletePartialFile(itemId)
         runningJobs.remove(itemId)?.cancel()
         dao.deleteById(itemId)
+    }
+
+    suspend fun deleteItems(ids: Collection<Long>) {
+        if (ids.isEmpty()) return
+        ids.forEach { id ->
+            downloadEngine.cancelActiveCall(id)
+            downloadEngine.deletePartialFile(id)
+            runningJobs.remove(id)?.cancel()
+        }
+        dao.deleteByIds(ids.toList())
     }
 
     suspend fun clearAll() {
@@ -554,6 +797,7 @@ class DownloadRepository(
             downloadEngine.cancelActiveCall(id)
             runningJobs.remove(id)?.cancel()
         }
+        downloadEngine.clearAllPartialFiles()
         dao.deleteAll()
     }
 
@@ -591,19 +835,35 @@ class DownloadRepository(
                         )
                     },
                     onFailure = { ex ->
-                        if (ex is CancellationException) {
-                            dao.updateStatus(itemId, DownloadStatus.CANCELLED.name, "Cancelled by user")
-                        } else {
-                            dao.updateStatus(
-                                itemId,
-                                DownloadStatus.FAILED.name,
-                                ex.message ?: "Download failed"
-                            )
+                        when {
+                            ex is DownloadPausedException -> {
+                                dao.updateStatus(itemId, DownloadStatus.PAUSED.name, ex.message ?: "Paused by user")
+                            }
+                            ex is CancellationException -> {
+                                if (downloadEngine.consumePausedFlag(itemId)) {
+                                    dao.updateStatus(itemId, DownloadStatus.PAUSED.name, "Paused by user")
+                                } else {
+                                    dao.updateStatus(itemId, DownloadStatus.CANCELLED.name, "Cancelled by user")
+                                }
+                            }
+                            else -> {
+                                dao.updateStatus(
+                                    itemId,
+                                    DownloadStatus.FAILED.name,
+                                    ex.message ?: "Download failed"
+                                )
+                            }
                         }
                     }
                 )
+            } catch (_: DownloadPausedException) {
+                dao.updateStatus(itemId, DownloadStatus.PAUSED.name, "Paused by user")
             } catch (_: CancellationException) {
-                dao.updateStatus(itemId, DownloadStatus.CANCELLED.name, "Cancelled by user")
+                if (downloadEngine.consumePausedFlag(itemId)) {
+                    dao.updateStatus(itemId, DownloadStatus.PAUSED.name, "Paused by user")
+                } else {
+                    dao.updateStatus(itemId, DownloadStatus.CANCELLED.name, "Cancelled by user")
+                }
             } finally {
                 runningJobs.remove(itemId)
             }
@@ -695,7 +955,10 @@ class DownloadRepository(
                             finishDownloadResult(itemId, dlRes, resolved.provider, resolved.title)
                             return@launch
                         } else {
-                            val errMsg = dlRes.exceptionOrNull()?.message ?: "Stream error"
+                            val dlEx = dlRes.exceptionOrNull()
+                            if (dlEx is DownloadPausedException) throw dlEx
+                            if (dlEx is CancellationException) throw dlEx
+                            val errMsg = dlEx?.message ?: "Stream error"
                             lastError = formatProviderError(entry.name, errMsg)
                             providerDao.recordFailure(entry.id, errMsg, System.currentTimeMillis() + cooldownMs)
                             steps[steps.lastIndex] = "${entry.name} $ROUTE_FAIL (stream)"
@@ -731,8 +994,14 @@ class DownloadRepository(
                 val msg = lastError
                     ?: "All configured APIs failed. Enable Free Direct or try Free Web downloader."
                 dao.updateStatus(itemId, DownloadStatus.FAILED.name, msg)
+            } catch (_: DownloadPausedException) {
+                dao.updateStatus(itemId, DownloadStatus.PAUSED.name, "Paused by user")
             } catch (_: CancellationException) {
-                dao.updateStatus(itemId, DownloadStatus.CANCELLED.name, "Cancelled by user")
+                if (downloadEngine.consumePausedFlag(itemId)) {
+                    dao.updateStatus(itemId, DownloadStatus.PAUSED.name, "Paused by user")
+                } else {
+                    dao.updateStatus(itemId, DownloadStatus.CANCELLED.name, "Cancelled by user")
+                }
             } finally {
                 runningJobs.remove(itemId)
             }
@@ -778,6 +1047,7 @@ class DownloadRepository(
             null
         } else {
             val ex = dlRes.exceptionOrNull()
+            if (ex is DownloadPausedException) throw ex
             if (ex is CancellationException) throw ex
             val errMsg = ex?.message ?: "Stream download failed"
             steps[steps.lastIndex] = "${FreeYouTubeExtractor.PROVIDER_NAME} $ROUTE_FAIL (stream)"
@@ -910,10 +1180,20 @@ class DownloadRepository(
                 )
             },
             onFailure = { ex ->
-                if (ex is CancellationException) {
-                    dao.updateStatus(itemId, DownloadStatus.CANCELLED.name, "Cancelled by user")
-                } else {
-                    dao.updateStatus(itemId, DownloadStatus.FAILED.name, ex.message ?: "Failed saving file")
+                when {
+                    ex is DownloadPausedException -> {
+                        dao.updateStatus(itemId, DownloadStatus.PAUSED.name, ex.message ?: "Paused by user")
+                    }
+                    ex is CancellationException -> {
+                        if (downloadEngine.consumePausedFlag(itemId)) {
+                            dao.updateStatus(itemId, DownloadStatus.PAUSED.name, "Paused by user")
+                        } else {
+                            dao.updateStatus(itemId, DownloadStatus.CANCELLED.name, "Cancelled by user")
+                        }
+                    }
+                    else -> {
+                        dao.updateStatus(itemId, DownloadStatus.FAILED.name, ex.message ?: "Failed saving file")
+                    }
                 }
             }
         )
@@ -924,5 +1204,6 @@ class DownloadRepository(
         const val ROUTE_SEP = " -> "
         const val ROUTE_OK = "OK"
         const val ROUTE_FAIL = "×"
+        const val WIFI_PAUSED_MESSAGE = "Waiting for Wi-Fi"
     }
 }

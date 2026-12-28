@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.AppPreferences
 import com.example.data.model.DownloadFormat
@@ -46,6 +47,9 @@ class PreferencesRepository(private val context: Context) {
         val LOCAL_API_SERVER_ALLOW_LAN = booleanPreferencesKey("local_api_server_allow_lan")
         val FREE_DIRECT_ENABLED = booleanPreferencesKey("free_direct_enabled")
         val SKIP_DUPLICATE_DOWNLOADS = booleanPreferencesKey("skip_duplicate_downloads")
+        val SKIP_WATCHED_VIDEOS = booleanPreferencesKey("skip_watched_videos")
+        val WATCHED_VIDEO_KEYS = stringSetPreferencesKey("watched_video_keys")
+        val WIFI_ONLY_DOWNLOADS = booleanPreferencesKey("wifi_only_downloads")
         val THEME_MODE = stringPreferencesKey("theme_mode")
     }
 
@@ -79,6 +83,8 @@ class PreferencesRepository(private val context: Context) {
             localApiServerAllowLan = prefs[Keys.LOCAL_API_SERVER_ALLOW_LAN] ?: false,
             freeDirectEnabled = prefs[Keys.FREE_DIRECT_ENABLED] ?: true,
             skipDuplicateDownloads = prefs[Keys.SKIP_DUPLICATE_DOWNLOADS] ?: true,
+            skipWatchedVideos = prefs[Keys.SKIP_WATCHED_VIDEOS] ?: true,
+            wifiOnlyDownloads = prefs[Keys.WIFI_ONLY_DOWNLOADS] ?: false,
             themeMode = prefs[Keys.THEME_MODE]
                 ?.let { name -> ThemeMode.entries.firstOrNull { it.name == name } }
                 ?: ThemeMode.SYSTEM
@@ -158,6 +164,46 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun saveSkipDuplicateDownloads(enabled: Boolean) {
         context.clipFetchDataStore.edit { it[Keys.SKIP_DUPLICATE_DOWNLOADS] = enabled }
+    }
+
+    suspend fun saveSkipWatchedVideos(enabled: Boolean) {
+        context.clipFetchDataStore.edit { it[Keys.SKIP_WATCHED_VIDEOS] = enabled }
+    }
+
+    val watchedVideoKeysFlow: Flow<Set<String>> = context.clipFetchDataStore.data
+        .catch { ex ->
+            if (ex is IOException) emit(emptyPreferences()) else throw ex
+        }
+        .map { prefs -> prefs[Keys.WATCHED_VIDEO_KEYS] ?: emptySet() }
+
+    suspend fun addWatchedVideoKey(key: String) {
+        val normalized = key.trim().lowercase()
+        if (normalized.isBlank()) return
+        context.clipFetchDataStore.edit { prefs ->
+            val current = prefs[Keys.WATCHED_VIDEO_KEYS]?.toMutableSet() ?: mutableSetOf()
+            current.add(normalized)
+            prefs[Keys.WATCHED_VIDEO_KEYS] = current
+        }
+    }
+
+    suspend fun removeWatchedVideoKey(key: String) {
+        val normalized = key.trim().lowercase()
+        if (normalized.isBlank()) return
+        context.clipFetchDataStore.edit { prefs ->
+            val current = prefs[Keys.WATCHED_VIDEO_KEYS]?.toMutableSet() ?: mutableSetOf()
+            current.remove(normalized)
+            prefs[Keys.WATCHED_VIDEO_KEYS] = current
+        }
+    }
+
+    suspend fun clearWatchedVideoKeys() {
+        context.clipFetchDataStore.edit { prefs ->
+            prefs[Keys.WATCHED_VIDEO_KEYS] = emptySet()
+        }
+    }
+
+    suspend fun saveWifiOnlyDownloads(enabled: Boolean) {
+        context.clipFetchDataStore.edit { it[Keys.WIFI_ONLY_DOWNLOADS] = enabled }
     }
 
     suspend fun saveThemeMode(mode: ThemeMode) {

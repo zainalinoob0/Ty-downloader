@@ -1,12 +1,14 @@
 package com.example.data.remote
 
 import com.example.data.DownloadRepository
+import com.example.data.local.CustomProviderEntity
 import com.example.data.local.DownloadItemEntity
 import com.example.data.model.AppPreferences
 import com.example.data.model.DownloadFormat
 import com.example.data.model.DownloadOptions
 import com.example.data.model.DownloadStatus
 import com.example.data.model.LocalApiServerStatus
+import com.example.data.model.ThemeMode
 import com.example.data.model.VideoQuality
 import com.example.domain.UrlParserAndCommandBuilder
 import kotlinx.coroutines.CancellationException
@@ -15,8 +17,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
@@ -56,8 +61,19 @@ class LocalApiServer(
     private var acceptJob: Job? = null
     private val requestCounter = AtomicInteger(0)
 
+    sealed interface RemoteUiCommand {
+        data class NavigateTab(val tab: String) : RemoteUiCommand
+        data class PlayOffline(val fileName: String? = null, val jobId: Long? = null, val latest: Boolean = true) : RemoteUiCommand
+        data object ClosePlayer : RemoteUiCommand
+        data class LoadUrlInFetch(val url: String, val inspect: Boolean = true) : RemoteUiCommand
+        data class Notify(val message: String) : RemoteUiCommand
+    }
+
     private val _status = MutableStateFlow(LocalApiServerStatus())
     val status: StateFlow<LocalApiServerStatus> = _status.asStateFlow()
+
+    private val _uiCommands = MutableSharedFlow<RemoteUiCommand>(extraBufferCapacity = 16)
+    val uiCommands: SharedFlow<RemoteUiCommand> = _uiCommands.asSharedFlow()
 
     @Synchronized
     fun start(
@@ -185,19 +201,39 @@ class LocalApiServer(
                         JSONArray()
                             .put("GET /api/v1/health")
                             .put("GET /api/v1/status")
+                            .put("GET /api/v1/settings")
+                            .put("POST|PATCH /api/v1/settings")
+                            .put("POST /api/v1/ui")
                             .put("POST /api/v1/control")
                             .put("GET /api/v1/inspect?url=https://youtu.be/VIDEO_ID")
                             .put("POST /api/v1/download")
                             .put("POST /api/v1/youtube")
                             .put("GET /api/v1/download?url=...&format=mp4|mp3&quality=best|1080|720|480")
-                            .put("GET /api/v1/jobs")
+                            .put("GET /api/v1/jobs?status=all|active|paused|completed|failed|queued_cli&limit=100")
                             .put("GET /api/v1/jobs/{id}")
+                            .put("POST /api/v1/jobs/{id}/pause")
+                            .put("POST /api/v1/jobs/{id}/resume")
                             .put("POST /api/v1/jobs/{id}/cancel")
                             .put("POST /api/v1/jobs/{id}/retry")
+                            .put("POST /api/v1/jobs/{id}/free_direct")
                             .put("DELETE /api/v1/jobs/{id}")
+                            .put("GET /api/v1/watched")
+                            .put("DELETE /api/v1/watched")
                             .put("GET /api/v1/files")
                             .put("GET /api/v1/files/{filename}")
+                            .put("DELETE /api/v1/files/{filename}")
                             .put("GET /api/v1/providers")
+                            .put("POST /api/v1/providers")
+                            .put("POST /api/v1/providers/{id}/toggle")
+                            .put("POST /api/v1/providers/{id}/key")
+                            .put("POST /api/v1/providers/{id}/check")
+                            .put("POST /api/v1/providers/{id}/reset_usage")
+                            .put("DELETE /api/v1/providers/{id}")
+                            .put("POST /api/v1/providers/check_all")
+                            .put("POST /api/v1/providers/reset_health")
+                            .put("POST /api/v1/providers/restore_defaults")
+                            .put("POST /api/v1/providers/import")
+                            .put("GET /api/v1/providers/export")
                     )
             )
             return 200
@@ -267,6 +303,17 @@ class LocalApiServer(
                             .put("is_youtube", media.linkType.isYouTube)
                             .put("is_bulk", media.linkType.isBulkTarget)
                             .put("content_length_bytes", media.contentLengthBytes)
+                            .put("duration_seconds", media.durationSeconds)
+                            .put("audio_size_bytes", media.audioSizeBytes)
+                            .put("sizes_estimated", media.qualitySizesEstimated)
+                            .put(
+                                "quality_sizes",
+                                JSONObject().apply {
+                                    media.qualitySizes.forEach { (q, bytes) ->
+                                        put(q.keycutValue, bytes)
+                                    }
+                                }
+                            )
                             .put("mime_type", media.mimeType)
                     )
                     200
@@ -292,6 +339,7 @@ class LocalApiServer(
                 DownloadStatus.entries.firstOrNull { it.name == item.status }?.isActive == true
             }
             val queuedCount = items.count { it.status == DownloadStatus.QUEUED_CLI.name }
+            val pausedCount = items.count { it.status == DownloadStatus.PAUSED.name }
             val completedCount = items.count { it.status == DownloadStatus.COMPLETED.name }
             val failedCount = items.count { it.status == DownloadStatus.FAILED.name }
             val hasUpstream = repository.hasEnabledLocalProvider() || prefs.companionServerUrl.isNotBlank()
@@ -303,18 +351,37 @@ class LocalApiServer(
                     .put("ok", true)
                     .put("base_url", _status.value.baseUrl)
                     .put("auto_download_after_select", prefs.autoDownloadAfterSelect)
+                    .put("skip_duplicate_downloads", prefs.skipDuplicateDownloads)
+                    .put("skip_watched_videos", prefs.skipWatchedVideos)
+                    .put("wifi_only_downloads", prefs.wifiOnlyDownloads)
+                    .put("free_direct_enabled", prefs.freeDirectEnabled)
                     .put("external_api_auto_start", prefs.externalApiAutoStart)
                     .put("default_format", prefs.defaultFormat.extension)
                     .put("default_quality", prefs.defaultQuality.keycutValue)
-                    .put("upstream_ready", hasUpstream)
+                    .put("theme_mode", prefs.themeMode.name.lowercase(Locale.US))
+                    .put("upstream_ready", hasUpstream || prefs.freeDirectEnabled)
                     .put("save_folder", repository.folderDisplayPath)
                     .put("active_downloads", activeCount)
+                    .put("paused_downloads", pausedCount)
                     .put("queued_in_app", queuedCount)
                     .put("completed_downloads", completedCount)
                     .put("failed_downloads", failedCount)
                     .put("saved_files", files.size)
             )
             return 200
+        }
+
+        if (req.method == "GET" && path == "/api/v1/settings") {
+            writeJson(output, 200, "OK", prefs.toSettingsJson())
+            return 200
+        }
+
+        if ((req.method == "POST" || req.method == "PATCH") && path == "/api/v1/settings") {
+            return handleUpdateSettings(req, prefs, output)
+        }
+
+        if (req.method == "POST" && path == "/api/v1/ui") {
+            return handleUiControl(req, output)
         }
 
         if (req.method == "POST" && path == "/api/v1/control") {
@@ -328,9 +395,18 @@ class LocalApiServer(
         }
 
         if (req.method == "GET" && path == "/api/v1/jobs") {
-            val items = repository.itemsFlow.first()
+            val statusFilter = req.queryParams["status"]?.trim()?.lowercase(Locale.US).orEmpty()
+            val limit = req.queryParams["limit"]?.toIntOrNull()?.coerceIn(1, 500) ?: 100
+            val items = repository.itemsFlow.first().filter { item ->
+                when (statusFilter) {
+                    "", "all" -> true
+                    "active" -> DownloadStatus.entries.firstOrNull { it.name == item.status }?.isActive == true
+                    "paused" -> item.status == DownloadStatus.PAUSED.name
+                    else -> item.status.equals(statusFilter, ignoreCase = true)
+                }
+            }
             val arr = JSONArray()
-            items.take(100).forEach { arr.put(it.toJson()) }
+            items.take(limit).forEach { arr.put(it.toJson()) }
             writeJson(
                 output = output,
                 status = 200,
@@ -357,6 +433,70 @@ class LocalApiServer(
                     .put("job", item.toJson())
             )
             return 200
+        }
+
+        if (req.method == "GET" && path == "/api/v1/watched") {
+            val keys = repository.watchedVideoKeysFlow.first().sorted()
+            val arr = JSONArray()
+            keys.forEach { arr.put(it) }
+            writeJson(
+                output = output,
+                status = 200,
+                reason = "OK",
+                json = JSONObject()
+                    .put("ok", true)
+                    .put("count", arr.length())
+                    .put("keys", arr)
+            )
+            return 200
+        }
+
+        if (req.method == "DELETE" && path == "/api/v1/watched") {
+            repository.clearWatchedVideos()
+            writeJson(
+                output = output,
+                status = 200,
+                reason = "OK",
+                json = JSONObject()
+                    .put("ok", true)
+                    .put("cleared", true)
+            )
+            return 200
+        }
+
+        if (req.method == "POST" && path.startsWith("/api/v1/jobs/") && path.endsWith("/pause")) {
+            val idPart = path.removePrefix("/api/v1/jobs/").removeSuffix("/pause")
+            val id = idPart.toLongOrNull() ?: return badRequest(output, "Invalid job ID.")
+            repository.getItemById(id) ?: return notFound(output, "Job $id not found.")
+            repository.pauseItem(id)
+            writeJson(
+                output = output,
+                status = 200,
+                reason = "OK",
+                json = JSONObject()
+                    .put("ok", true)
+                    .put("job_id", id)
+                    .put("status", DownloadStatus.PAUSED.name)
+            )
+            return 200
+        }
+
+        if (req.method == "POST" && path.startsWith("/api/v1/jobs/") && path.endsWith("/resume")) {
+            val idPart = path.removePrefix("/api/v1/jobs/").removeSuffix("/resume")
+            val id = idPart.toLongOrNull() ?: return badRequest(output, "Invalid job ID.")
+            val item = repository.getItemById(id) ?: return notFound(output, "Job $id not found.")
+            val resumed = repository.resumeItem(item, prefs.companionServerUrl, prefs.apiToken)
+            writeJson(
+                output = output,
+                status = 202,
+                reason = "Accepted",
+                json = JSONObject()
+                    .put("ok", true)
+                    .put("job_id", id)
+                    .put("resumed", resumed)
+                    .put("status", if (resumed) "resuming" else "waiting_for_wifi")
+            )
+            return 202
         }
 
         if (req.method == "POST" && path.startsWith("/api/v1/jobs/") && path.endsWith("/cancel")) {
@@ -388,6 +528,23 @@ class LocalApiServer(
                     .put("ok", true)
                     .put("job_id", id)
                     .put("status", "retrying")
+            )
+            return 202
+        }
+
+        if (req.method == "POST" && path.startsWith("/api/v1/jobs/") && path.endsWith("/free_direct")) {
+            val idPart = path.removePrefix("/api/v1/jobs/").removeSuffix("/free_direct")
+            val id = idPart.toLongOrNull() ?: return badRequest(output, "Invalid job ID.")
+            val item = repository.getItemById(id) ?: return notFound(output, "Job $id not found.")
+            repository.retryItemWithFreeDirect(item)
+            writeJson(
+                output = output,
+                status = 202,
+                reason = "Accepted",
+                json = JSONObject()
+                    .put("ok", true)
+                    .put("job_id", id)
+                    .put("status", "retrying_free_direct")
             )
             return 202
         }
@@ -460,16 +617,39 @@ class LocalApiServer(
             return 200
         }
 
+        if (req.method == "DELETE" && path.startsWith("/api/v1/files/")) {
+            val encodedName = path.removePrefix("/api/v1/files/")
+            val requestedName = URLDecoder.decode(encodedName, StandardCharsets.UTF_8.name())
+            if (requestedName.isBlank() || requestedName.contains('/') || requestedName.contains('\\') || requestedName.contains("..")) {
+                return badRequest(output, "Invalid file name.")
+            }
+            val file = repository.scanDownloadedFolder().firstOrNull { it.displayName == requestedName }
+                ?: return notFound(output, "File not found in ${repository.folderDisplayPath}.")
+            val deleted = repository.deleteDownloadedFile(file)
+            writeJson(
+                output = output,
+                status = if (deleted) 200 else 500,
+                reason = if (deleted) "OK" else "Internal Server Error",
+                json = JSONObject()
+                    .put("ok", deleted)
+                    .put("deleted_file", requestedName)
+            )
+            return if (deleted) 200 else 500
+        }
+
         if (req.method == "GET" && path == "/api/v1/providers") {
             val providers = repository.getLocalProvidersSnapshot()
             val arr = JSONArray()
             providers.forEach { p ->
                 arr.put(
                     JSONObject()
+                        .put("id", p.id)
                         .put("name", p.name)
                         .put("enabled", p.enabled)
                         .put("priority", p.priority)
                         .put("method", p.method)
+                        .put("request_url", p.requestUrl)
+                        .put("auth_type", p.authType)
                         .put("has_key", p.apiKey.isNotBlank() || p.authType == "none")
                         .put("free_tier", p.freeTierLabel)
                         .put("quota", p.monthlyQuotaCredits)
@@ -491,6 +671,129 @@ class LocalApiServer(
                     .put("count", arr.length())
                     .put("providers", arr)
             )
+            return 200
+        }
+
+        if (req.method == "GET" && path == "/api/v1/providers/export") {
+            val exported = repository.exportProvidersJson()
+            writeJson(
+                output = output,
+                status = 200,
+                reason = "OK",
+                json = JSONObject(exported).put("ok", true)
+            )
+            return 200
+        }
+
+        if (req.method == "POST" && path == "/api/v1/providers/import") {
+            if (req.body.isBlank()) return badRequest(output, "JSON body is required.")
+            val res = repository.importProvidersJson(req.body)
+            return res.fold(
+                onSuccess = { count ->
+                    writeJson(output, 200, "OK", JSONObject().put("ok", true).put("imported", count))
+                    200
+                },
+                onFailure = { ex -> badRequest(output, ex.message ?: "Invalid providers JSON") }
+            )
+        }
+
+        if (req.method == "POST" && path == "/api/v1/providers/check_all") {
+            val providers = repository.getLocalProvidersSnapshot()
+                .filter { it.enabled && repository.isProviderConfigured(it) }
+            val results = JSONArray()
+            providers.forEach { p ->
+                val check = repository.checkProvider(p)
+                results.put(
+                    JSONObject()
+                        .put("id", p.id)
+                        .put("name", p.name)
+                        .put("ok", check.ok)
+                        .put("status", check.statusLabel)
+                        .put("message", check.message)
+                        .put("latency_ms", check.latencyMs)
+                )
+            }
+            writeJson(
+                output,
+                200,
+                "OK",
+                JSONObject().put("ok", true).put("checked", results.length()).put("results", results)
+            )
+            return 200
+        }
+
+        if (req.method == "POST" && path == "/api/v1/providers/reset_health") {
+            repository.resetAllProviderHealth()
+            writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", "reset_health"))
+            return 200
+        }
+
+        if (req.method == "POST" && path == "/api/v1/providers/restore_defaults") {
+            val added = repository.restoreDefaultProviders()
+            writeJson(output, 200, "OK", JSONObject().put("ok", true).put("added", added))
+            return 200
+        }
+
+        if (req.method == "POST" && path == "/api/v1/providers") {
+            return handleCreateProvider(req, output)
+        }
+
+        if (req.method == "POST" && path.startsWith("/api/v1/providers/") && path.endsWith("/toggle")) {
+            val id = path.removePrefix("/api/v1/providers/").removeSuffix("/toggle").toLongOrNull()
+                ?: return badRequest(output, "Invalid provider ID.")
+            val bodyJson = runCatching { JSONObject(req.body) }.getOrNull()
+                ?: return badRequest(output, "Invalid JSON body.")
+            val enabled = bodyJson.optBoolean("enabled", true)
+            repository.setLocalProviderEnabled(id, enabled)
+            writeJson(output, 200, "OK", JSONObject().put("ok", true).put("provider_id", id).put("enabled", enabled))
+            return 200
+        }
+
+        if (req.method == "POST" && path.startsWith("/api/v1/providers/") && path.endsWith("/key")) {
+            val id = path.removePrefix("/api/v1/providers/").removeSuffix("/key").toLongOrNull()
+                ?: return badRequest(output, "Invalid provider ID.")
+            val bodyJson = runCatching { JSONObject(req.body) }.getOrNull()
+                ?: return badRequest(output, "Invalid JSON body.")
+            val key = bodyJson.optString("api_key", bodyJson.optString("key", "")).trim()
+            repository.updateProviderApiKey(id, key)
+            writeJson(output, 200, "OK", JSONObject().put("ok", true).put("provider_id", id).put("has_key", key.isNotBlank()))
+            return 200
+        }
+
+        if (req.method == "POST" && path.startsWith("/api/v1/providers/") && path.endsWith("/check")) {
+            val id = path.removePrefix("/api/v1/providers/").removeSuffix("/check").toLongOrNull()
+                ?: return badRequest(output, "Invalid provider ID.")
+            val provider = repository.getLocalProvidersSnapshot().firstOrNull { it.id == id }
+                ?: return notFound(output, "Provider $id not found.")
+            val check = repository.checkProvider(provider)
+            writeJson(
+                output,
+                200,
+                "OK",
+                JSONObject()
+                    .put("ok", check.ok)
+                    .put("provider_id", id)
+                    .put("name", provider.name)
+                    .put("status", check.statusLabel)
+                    .put("message", check.message)
+                    .put("latency_ms", check.latencyMs)
+            )
+            return 200
+        }
+
+        if (req.method == "POST" && path.startsWith("/api/v1/providers/") && path.endsWith("/reset_usage")) {
+            val id = path.removePrefix("/api/v1/providers/").removeSuffix("/reset_usage").toLongOrNull()
+                ?: return badRequest(output, "Invalid provider ID.")
+            repository.resetProviderUsage(id)
+            writeJson(output, 200, "OK", JSONObject().put("ok", true).put("provider_id", id))
+            return 200
+        }
+
+        if (req.method == "DELETE" && path.startsWith("/api/v1/providers/")) {
+            val id = path.removePrefix("/api/v1/providers/").toLongOrNull()
+                ?: return badRequest(output, "Invalid provider ID.")
+            repository.deleteLocalProvider(id)
+            writeJson(output, 200, "OK", JSONObject().put("ok", true).put("deleted_provider_id", id))
             return 200
         }
 
@@ -566,8 +869,25 @@ class LocalApiServer(
             maxItems = maxItems
         )
 
-        val hasUpstream = repository.hasEnabledLocalProvider() || prefs.companionServerUrl.isNotBlank()
+        val skipDuplicates = bodyJson?.optBoolean("skip_duplicates", prefs.skipDuplicateDownloads)
+            ?: req.queryParams["skip_duplicates"]?.toBooleanStrictOrNull()
+            ?: prefs.skipDuplicateDownloads
+        val skipWatched = bodyJson?.optBoolean("skip_watched", prefs.skipWatchedVideos)
+            ?: req.queryParams["skip_watched"]?.toBooleanStrictOrNull()
+            ?: prefs.skipWatchedVideos
+        val forceFreeDirect = bodyJson?.optBoolean("force_free_direct", false) == true ||
+            req.queryParams["force_free_direct"]?.equals("true", ignoreCase = true) == true
+        val effectiveOptions = if (forceFreeDirect) {
+            options.copy(selectedProvider = FreeYouTubeExtractor.PROVIDER_NAME)
+        } else {
+            options
+        }
+
+        val hasUpstream = repository.hasEnabledLocalProvider() ||
+            prefs.companionServerUrl.isNotBlank() ||
+            prefs.freeDirectEnabled
         var savedOnlyInQueue = false
+        var skippedDuplicate = false
 
         val jobIds = if (cleanedUrls.size == 1 && !channelTab.equals("shorts", ignoreCase = true)) {
             val singleUrl = cleanedUrls.first()
@@ -580,35 +900,62 @@ class LocalApiServer(
                     repository.startBulkBatchReturningIds(
                         urls = cleanedUrls,
                         channelTargetTab = channelTab,
-                        options = options,
+                        options = effectiveOptions,
                         serverUrl = prefs.companionServerUrl,
-                        apiToken = prefs.apiToken
+                        apiToken = prefs.apiToken,
+                        skipDuplicates = skipDuplicates
                     )
                 } else {
                     savedOnlyInQueue = true
-                    repository.saveBulkCliQueueReturningIds(cleanedUrls, channelTab, options)
+                    repository.saveBulkCliQueueReturningIds(cleanedUrls, channelTab, effectiveOptions)
                 }
             } else {
-                val inspected = repository.inspectLink(singleUrl).getOrNull()
-                val media = inspected ?: com.example.data.model.InspectedMedia(
-                    originalUrl = singleUrl,
-                    canonicalUrl = parsed.canonicalUrl,
-                    title = parsed.suggestedName,
-                    author = parsed.linkType.label,
-                    thumbnailUrl = parsed.thumbnailUrl,
-                    linkType = parsed.linkType,
-                    videoId = parsed.videoId,
-                    playlistId = parsed.playlistId
-                )
-                val id = when {
-                    media.linkType.isDirectMedia -> repository.startDirectDownload(media, options)
-                    hasUpstream -> repository.startRoutedDownload(media, options, prefs.companionServerUrl, prefs.apiToken)
-                    else -> {
-                        savedOnlyInQueue = true
-                        repository.saveQueuedCliItem(media, options)
-                    }
+                val watchedReason = if (skipWatched) repository.watchedSkipReason(parsed.canonicalUrl, singleUrl) else null
+                if (watchedReason != null) {
+                    writeJson(
+                        output = output,
+                        status = 200,
+                        reason = "OK",
+                        json = JSONObject()
+                            .put("ok", true)
+                            .put("status", "watched_skipped")
+                            .put("skipped_watched", true)
+                            .put("message", watchedReason)
+                    )
+                    return 200
                 }
-                listOf(id)
+                val existing = if (skipDuplicates) repository.findDuplicateDownload(singleUrl, effectiveOptions.format) else null
+                if (existing != null) {
+                    skippedDuplicate = true
+                    listOf(existing.id)
+                } else {
+                    val inspected = repository.inspectLink(singleUrl).getOrNull()
+                    val media = inspected ?: com.example.data.model.InspectedMedia(
+                        originalUrl = singleUrl,
+                        canonicalUrl = parsed.canonicalUrl,
+                        title = parsed.suggestedName,
+                        author = parsed.linkType.label,
+                        thumbnailUrl = parsed.thumbnailUrl,
+                        linkType = parsed.linkType,
+                        videoId = parsed.videoId,
+                        playlistId = parsed.playlistId
+                    )
+                    val canFreeDirect = prefs.freeDirectEnabled && repository.supportsFreeDirect(media.canonicalUrl)
+                    val id = when {
+                        media.linkType.isDirectMedia -> repository.startDirectDownload(media, effectiveOptions)
+                        hasUpstream || canFreeDirect -> repository.startRoutedDownload(
+                            media = media,
+                            options = effectiveOptions,
+                            serverUrl = prefs.companionServerUrl,
+                            apiToken = prefs.apiToken
+                        )
+                        else -> {
+                            savedOnlyInQueue = true
+                            repository.saveQueuedCliItem(media, effectiveOptions)
+                        }
+                    }
+                    listOf(id)
+                }
             }
         } else {
             val hasOnlyDirect = cleanedUrls.all {
@@ -618,9 +965,10 @@ class LocalApiServer(
                 repository.startBulkBatchReturningIds(
                     urls = cleanedUrls,
                     channelTargetTab = channelTab,
-                    options = options,
+                    options = effectiveOptions,
                     serverUrl = prefs.companionServerUrl,
-                    apiToken = prefs.apiToken
+                    apiToken = prefs.apiToken,
+                    skipDuplicates = skipDuplicates
                 )
             } else {
                 savedOnlyInQueue = true
@@ -641,7 +989,12 @@ class LocalApiServer(
             reason = "Accepted",
             json = JSONObject()
                 .put("ok", true)
-                .put("status", if (savedOnlyInQueue) "saved_in_app" else "downloading")
+                .put("status", when {
+                    skippedDuplicate -> "duplicate_skipped"
+                    savedOnlyInQueue -> "saved_in_app"
+                    else -> "downloading"
+                })
+                .put("skipped_duplicate", skippedDuplicate)
                 .put("saved_in_app", true)
                 .put("count", jobIds.size)
                 .put("job_id", jobIds.first())
@@ -652,15 +1005,190 @@ class LocalApiServer(
                 .put("quality", quality.keycutValue)
                 .put(
                     "message",
-                    if (savedOnlyInQueue) {
-                        "Saved in ClipFetch app queue. Configure a provider or KeyCut server to fetch stream automatically."
-                    } else {
-                        "Download started automatically inside ClipFetch."
+                    when {
+                        skippedDuplicate -> "Duplicate link skipped; returning existing job."
+                        savedOnlyInQueue -> "Saved in ClipFetch app queue. Configure a provider or KeyCut server to fetch stream automatically."
+                        else -> "Download started automatically inside ClipFetch."
                     }
                 )
         )
         return 202
     }
+
+    private suspend fun handleCreateProvider(
+        req: ParsedHttpRequest,
+        output: OutputStream
+    ): Int {
+        val body = runCatching { JSONObject(req.body) }.getOrNull()
+            ?: return badRequest(output, "Invalid JSON request body.")
+        val name = body.optString("name").trim()
+        val requestUrl = body.optString("request_url", body.optString("url", "")).trim()
+        if (name.isBlank() || requestUrl.isBlank()) {
+            return badRequest(output, "'name' and 'request_url' are required.")
+        }
+        val matchArr = body.optJSONArray("match")?.toString()
+            ?: JSONArray().put("youtube\\.com").put("youtu\\.be").toString()
+        val entity = CustomProviderEntity(
+            name = name,
+            enabled = body.optBoolean("enabled", true),
+            priority = body.optInt("priority", 20),
+            matchPatternsJson = matchArr,
+            apiKey = body.optString("api_key", body.optString("key", "")).trim(),
+            keyEnv = body.optString("key_env", ""),
+            authType = body.optString("auth_type", "none").trim().lowercase(Locale.US),
+            authName = body.optString("auth_name", "").trim(),
+            method = body.optString("method", "GET").trim().uppercase(Locale.US),
+            requestUrl = requestUrl,
+            paramsJson = body.optJSONObject("params")?.toString() ?: "{}",
+            headersJson = body.optJSONObject("headers")?.toString() ?: "{}",
+            bodyJson = body.optJSONObject("body")?.toString() ?: "{}",
+            extractFileUrl = body.optString("extract_file_url", "data.url"),
+            extractAudioUrl = body.optString("extract_audio_url", ""),
+            extractTitle = body.optString("extract_title", "data.title"),
+            extractThumbnail = body.optString("extract_thumbnail", "data.thumbnail"),
+            extractExt = body.optString("extract_ext", "data.ext"),
+            healthCheckUrl = body.optString("health_check_url", "")
+        )
+        val id = repository.upsertLocalProvider(entity)
+        writeJson(output, 201, "Created", JSONObject().put("ok", true).put("id", id).put("name", name))
+        return 201
+    }
+
+    private suspend fun handleUpdateSettings(
+        req: ParsedHttpRequest,
+        prefs: AppPreferences,
+        output: OutputStream
+    ): Int {
+        val body = runCatching { JSONObject(req.body) }.getOrNull()
+            ?: return badRequest(output, "Invalid JSON request body.")
+        if (body.has("default_format")) {
+            val raw = body.optString("default_format")
+            val fmt = if (raw.equals("mp3", true) || raw.equals("audio", true)) DownloadFormat.MP3 else DownloadFormat.MP4
+            repository.saveDefaultFormat(fmt)
+        }
+        if (body.has("default_quality")) {
+            val raw = body.optString("default_quality")
+            val q = VideoQuality.entries.firstOrNull {
+                it.keycutValue.equals(raw, true) || it.label.equals(raw, true) || it.name.equals(raw, true)
+            } ?: prefs.defaultQuality
+            repository.saveDefaultQuality(q)
+        }
+        if (body.has("default_subtitles")) repository.saveDefaultSubtitles(body.optBoolean("default_subtitles"))
+        if (body.has("default_embed_thumbnail")) repository.saveDefaultEmbedThumbnail(body.optBoolean("default_embed_thumbnail"))
+        if (body.has("default_number_playlist")) repository.saveDefaultNumberPlaylist(body.optBoolean("default_number_playlist"))
+        if (body.has("auto_inspect_on_share")) repository.saveAutoInspectOnShare(body.optBoolean("auto_inspect_on_share"))
+        if (body.has("auto_download_after_select")) repository.saveAutoDownloadAfterSelect(body.optBoolean("auto_download_after_select"))
+        if (body.has("skip_duplicate_downloads")) repository.saveSkipDuplicateDownloads(body.optBoolean("skip_duplicate_downloads"))
+        if (body.has("skip_watched_videos")) repository.saveSkipWatchedVideos(body.optBoolean("skip_watched_videos"))
+        if (body.has("wifi_only_downloads")) repository.saveWifiOnlyDownloads(body.optBoolean("wifi_only_downloads"))
+        if (body.has("free_direct_enabled")) repository.saveFreeDirectEnabled(body.optBoolean("free_direct_enabled"))
+        if (body.has("auto_rotate_on_fail")) repository.saveAutoRotateOnFail(body.optBoolean("auto_rotate_on_fail"))
+        if (body.has("rotation_cooldown_seconds")) {
+            repository.saveRotationCooldownSeconds(body.optInt("rotation_cooldown_seconds", 60).coerceIn(5, 3600))
+        }
+        if (body.has("external_api_enabled")) repository.saveExternalApiEnabled(body.optBoolean("external_api_enabled"))
+        if (body.has("external_api_auto_start")) repository.saveExternalApiAutoStart(body.optBoolean("external_api_auto_start"))
+        if (body.has("external_api_key")) repository.saveExternalApiKey(body.optString("external_api_key"))
+        if (body.has("local_api_allow_lan")) repository.saveLocalApiServerAllowLan(body.optBoolean("local_api_allow_lan"))
+        if (body.has("local_api_port")) {
+            repository.saveLocalApiServerPort(body.optInt("local_api_port", AppPreferences.DEFAULT_LOCAL_API_PORT).coerceIn(1024, 65535))
+        }
+        if (body.has("companion_server_url") || body.has("companion_token")) {
+            repository.saveServerConfig(
+                serverUrl = if (body.has("companion_server_url")) body.optString("companion_server_url") else prefs.companionServerUrl,
+                apiToken = if (body.has("companion_token")) body.optString("companion_token") else prefs.apiToken
+            )
+        }
+        if (body.has("theme_mode")) {
+            val raw = body.optString("theme_mode")
+            val mode = ThemeMode.entries.firstOrNull { it.name.equals(raw, true) || it.label.equals(raw, true) }
+            if (mode != null) repository.saveThemeMode(mode)
+        }
+        val updated = repository.preferencesFlow.first()
+        writeJson(output, 200, "OK", updated.toSettingsJson())
+        return 200
+    }
+
+    private fun handleUiControl(
+        req: ParsedHttpRequest,
+        output: OutputStream
+    ): Int {
+        val body = runCatching { JSONObject(req.body) }.getOrNull()
+            ?: return badRequest(output, "Invalid JSON request body.")
+        return dispatchUiAction(body, output)
+    }
+
+    private fun dispatchUiAction(body: JSONObject, output: OutputStream): Int {
+        val action = body.optString("action").trim().lowercase(Locale.US)
+        when (action) {
+            "navigate" -> {
+                val tab = body.optString("tab").trim().lowercase(Locale.US)
+                if (tab !in setOf("fetch", "library", "queue", "files", "downloads", "folder", "server", "api", "settings")) {
+                    return badRequest(output, "Invalid tab '$tab'. Use: fetch, library, files, server.")
+                }
+                _uiCommands.tryEmit(RemoteUiCommand.NavigateTab(tab))
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action).put("tab", tab))
+                return 200
+            }
+            "play" -> {
+                val fileName = body.optString("file_name").takeIf { it.isNotBlank() }
+                val jobId = if (body.has("job_id")) body.optLong("job_id").takeIf { it > 0L } else null
+                val latest = body.optBoolean("latest", fileName == null && jobId == null)
+                _uiCommands.tryEmit(RemoteUiCommand.PlayOffline(fileName = fileName, jobId = jobId, latest = latest))
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action))
+                return 200
+            }
+            "close_player" -> {
+                _uiCommands.tryEmit(RemoteUiCommand.ClosePlayer)
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action))
+                return 200
+            }
+            "load_url" -> {
+                val url = body.optString("url").trim()
+                if (url.isBlank()) return badRequest(output, "'url' is required.")
+                val inspect = body.optBoolean("inspect", true)
+                _uiCommands.tryEmit(RemoteUiCommand.LoadUrlInFetch(url = url, inspect = inspect))
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action).put("url", url).put("inspect", inspect))
+                return 200
+            }
+            "notify" -> {
+                val message = body.optString("message").trim()
+                if (message.isBlank()) return badRequest(output, "'message' is required.")
+                _uiCommands.tryEmit(RemoteUiCommand.Notify(message))
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action).put("message", message))
+                return 200
+            }
+            else -> return badRequest(
+                output,
+                "Unsupported UI action '$action'. Use: navigate, play, close_player, load_url, notify."
+            )
+        }
+    }
+
+    private fun AppPreferences.toSettingsJson(): JSONObject = JSONObject()
+        .put("ok", true)
+        .put("default_format", defaultFormat.extension)
+        .put("default_quality", defaultQuality.keycutValue)
+        .put("default_subtitles", defaultSubtitles)
+        .put("default_embed_thumbnail", defaultEmbedThumbnail)
+        .put("default_number_playlist", defaultNumberPlaylist)
+        .put("auto_inspect_on_share", autoInspectOnShare)
+        .put("auto_download_after_select", autoDownloadAfterSelect)
+        .put("skip_duplicate_downloads", skipDuplicateDownloads)
+        .put("skip_watched_videos", skipWatchedVideos)
+        .put("wifi_only_downloads", wifiOnlyDownloads)
+        .put("free_direct_enabled", freeDirectEnabled)
+        .put("auto_rotate_on_fail", autoRotateOnFail)
+        .put("rotation_cooldown_seconds", rotationCooldownSeconds)
+        .put("theme_mode", themeMode.name.lowercase(Locale.US))
+        .put("companion_server_url", companionServerUrl)
+        .put("has_companion_token", apiToken.isNotBlank())
+        .put("external_api_enabled", externalApiEnabled)
+        .put("external_api_auto_start", externalApiAutoStart)
+        .put("has_external_api_key", externalApiKey.isNotBlank())
+        .put("local_api_enabled", localApiServerEnabled)
+        .put("local_api_port", localApiServerPort)
+        .put("local_api_allow_lan", localApiServerAllowLan)
 
     private suspend fun handleRemoteControl(
         req: ParsedHttpRequest,
@@ -671,6 +1199,42 @@ class LocalApiServer(
             ?: return badRequest(output, "Invalid JSON request body.")
         val action = bodyJson.optString("action").trim().lowercase(Locale.US)
         when (action) {
+            "pause_all" -> {
+                val paused = repository.pauseAllActive()
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action).put("paused", paused))
+                return 200
+            }
+            "resume_paused" -> {
+                if (prefs.wifiOnlyDownloads && !repository.isOnWifiOrUnmetered()) {
+                    writeJson(
+                        output,
+                        200,
+                        "OK",
+                        JSONObject()
+                            .put("ok", true)
+                            .put("action", action)
+                            .put("resumed", 0)
+                            .put("waiting_for_wifi", true)
+                            .put("message", "Wi-Fi only mode is enabled and device is not on Wi-Fi.")
+                    )
+                    return 200
+                }
+                val resumed = repository.resumeAllPaused(prefs.companionServerUrl, prefs.apiToken)
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action).put("resumed", resumed))
+                return 200
+            }
+            "delete_jobs" -> {
+                val arr = bodyJson.optJSONArray("job_ids") ?: return badRequest(output, "'job_ids' array is required.")
+                val ids = mutableListOf<Long>()
+                for (i in 0 until arr.length()) {
+                    val id = arr.optLong(i, -1L)
+                    if (id > 0L) ids.add(id)
+                }
+                if (ids.isEmpty()) return badRequest(output, "'job_ids' must contain at least one positive ID.")
+                repository.deleteItems(ids)
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action).put("deleted", ids.size))
+                return 200
+            }
             "cancel_all" -> {
                 val cancelled = repository.cancelAllActive()
                 writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action).put("cancelled", cancelled))
@@ -687,9 +1251,70 @@ class LocalApiServer(
                 return 200
             }
             "set_auto_download" -> {
-                val enabled = bodyJson.optBoolean("enabled", true)
+                val enabled = bodyJson.optBoolean("enabled", false)
                 repository.saveAutoDownloadAfterSelect(enabled)
                 writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action).put("auto_download_after_select", enabled))
+                return 200
+            }
+            "set_skip_duplicates" -> {
+                val enabled = bodyJson.optBoolean("enabled", true)
+                repository.saveSkipDuplicateDownloads(enabled)
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action).put("skip_duplicate_downloads", enabled))
+                return 200
+            }
+            "set_skip_watched" -> {
+                val enabled = bodyJson.optBoolean("enabled", true)
+                repository.saveSkipWatchedVideos(enabled)
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action).put("skip_watched_videos", enabled))
+                return 200
+            }
+            "set_wifi_only" -> {
+                val enabled = bodyJson.optBoolean("enabled", false)
+                repository.saveWifiOnlyDownloads(enabled)
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action).put("wifi_only_downloads", enabled))
+                return 200
+            }
+            "mark_watched" -> {
+                val url = bodyJson.optString("url").trim()
+                if (url.isBlank()) return badRequest(output, "'url' is required.")
+                repository.markWatched(url)
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action).put("url", url))
+                return 200
+            }
+            "unmark_watched" -> {
+                val url = bodyJson.optString("url").trim()
+                if (url.isBlank()) return badRequest(output, "'url' is required.")
+                repository.unmarkWatched(url)
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action).put("url", url))
+                return 200
+            }
+            "clear_watched" -> {
+                repository.clearWatchedVideos()
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action))
+                return 200
+            }
+            "set_free_direct" -> {
+                val enabled = bodyJson.optBoolean("enabled", true)
+                repository.saveFreeDirectEnabled(enabled)
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action).put("free_direct_enabled", enabled))
+                return 200
+            }
+            "set_theme" -> {
+                val raw = bodyJson.optString("theme", bodyJson.optString("theme_mode", ""))
+                val mode = ThemeMode.entries.firstOrNull { it.name.equals(raw, true) || it.label.equals(raw, true) }
+                    ?: return badRequest(output, "Invalid theme '$raw'. Use: system, light, dark.")
+                repository.saveThemeMode(mode)
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action).put("theme_mode", mode.name.lowercase(Locale.US)))
+                return 200
+            }
+            "reset_provider_health" -> {
+                repository.resetAllProviderHealth()
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action))
+                return 200
+            }
+            "restore_defaults" -> {
+                val added = repository.restoreDefaultProviders()
+                writeJson(output, 200, "OK", JSONObject().put("ok", true).put("action", action).put("added", added))
                 return 200
             }
             "set_defaults" -> {
@@ -718,9 +1343,12 @@ class LocalApiServer(
                 )
                 return 200
             }
+            "navigate", "play", "close_player", "load_url", "notify" -> {
+                return dispatchUiAction(bodyJson, output)
+            }
             else -> return badRequest(
                 output,
-                "Unsupported action '$action'. Use: cancel_all, retry_failed, clear_history, set_auto_download, set_defaults."
+                "Unsupported action '$action'. Use: pause_all, resume_paused, delete_jobs, cancel_all, retry_failed, clear_history, set_auto_download, set_skip_duplicates, set_skip_watched, set_wifi_only, mark_watched, unmark_watched, clear_watched, set_free_direct, set_theme, set_defaults, reset_provider_health, restore_defaults, navigate, play, close_player, load_url, notify."
             )
         }
     }
@@ -779,6 +1407,9 @@ class LocalApiServer(
         .put("progress", progress)
         .put("downloaded_bytes", downloadedBytes)
         .put("total_bytes", totalBytes)
+        .put("remaining_bytes", UrlParserAndCommandBuilder.computeRemainingBytes(downloadedBytes, totalBytes))
+        .put("speed_bytes_per_sec", speedBytesPerSec)
+        .put("eta_seconds", UrlParserAndCommandBuilder.computeEtaSeconds(downloadedBytes, totalBytes, speedBytesPerSec))
         .put("provider_used", providerUsed)
         .put("rotation_log", rotationLog)
         .put("file_name", fileName)
@@ -869,7 +1500,7 @@ class LocalApiServer(
             append("Content-Type: application/json; charset=utf-8\r\n")
             append("Content-Length: ${bytes.size}\r\n")
             append("Access-Control-Allow-Origin: *\r\n")
-            append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n")
+            append("Access-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\n")
             append("Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n")
             append("Connection: close\r\n\r\n")
         }.toByteArray(StandardCharsets.US_ASCII)
@@ -882,7 +1513,7 @@ class LocalApiServer(
         val headers = buildString {
             append("HTTP/1.1 $status $reason\r\n")
             append("Access-Control-Allow-Origin: *\r\n")
-            append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n")
+            append("Access-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\n")
             append("Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n")
             append("Content-Length: 0\r\n")
             append("Connection: close\r\n\r\n")
