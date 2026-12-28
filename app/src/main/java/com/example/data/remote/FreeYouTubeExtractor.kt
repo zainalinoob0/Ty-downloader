@@ -24,6 +24,13 @@ data class FreeStreamResult(
     val clientUsed: String
 )
 
+data class YouTubeFormatSizes(
+    val videoSizes: Map<VideoQuality, Long>,
+    val audioSizeBytes: Long,
+    val durationSeconds: Int,
+    val estimated: Boolean
+)
+
 /**
  * Zero-API-key, on-device YouTube stream extractor using YouTube's InnerTube
  * `/youtubei/v1/player` endpoint from the user's own device connection.
@@ -168,6 +175,169 @@ class FreeYouTubeExtractor(
             IOException(
                 lastError ?: "YouTube blocked direct free extraction. Try Free Web or an API key."
             )
+        )
+    }
+
+    suspend fun fetchFormatSizes(url: String): Result<YouTubeFormatSizes> = withContext(Dispatchers.IO) {
+        val videoId = extractVideoId(url)
+            ?: return@withContext Result.failure(IOException("Not a single YouTube video or Short link."))
+
+        var lastError: String? = null
+        for (profile in clientProfiles) {
+            try {
+                val payload = JSONObject().apply {
+                    put("videoId", videoId)
+                    put("contentCheckOk", true)
+                    put("racyCheckOk", true)
+                    put(
+                        "context",
+                        JSONObject().put(
+                            "client",
+                            JSONObject().apply {
+                                put("clientName", profile.clientName)
+                                put("clientVersion", profile.clientVersion)
+                                put("hl", "en")
+                                put("gl", "US")
+                                profile.extraFields.forEach { (k, v) -> put(k, v) }
+                            }
+                        )
+                    )
+                }
+
+                val request = Request.Builder()
+                    .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                    .header("Content-Type", "application/json")
+                    .header("User-Agent", profile.userAgent)
+                    .header("X-YouTube-Client-Name", profile.clientNameHeaderId)
+                    .header("X-YouTube-Client-Version", profile.clientVersion)
+                    .post(payload.toString().toRequestBody(jsonMediaType))
+                    .build()
+
+                okHttpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        lastError = "HTTP ${response.code}"
+                        return@use
+                    }
+                    val parsed = parseFormatSizes(response.body?.string().orEmpty())
+                    if (parsed.isSuccess) return@withContext parsed
+                    lastError = parsed.exceptionOrNull()?.message
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (ex: Exception) {
+                lastError = ex.message
+            }
+        }
+        Result.failure(IOException(lastError ?: "Could not fetch quality sizes"))
+    }
+
+    internal fun parseFormatSizes(rawJson: String): Result<YouTubeFormatSizes> = runCatching {
+        val root = JSONObject(rawJson)
+        val details = root.optJSONObject("videoDetails")
+        val durationSec = details?.optString("lengthSeconds")?.toIntOrNull() ?: 0
+        val streaming = root.optJSONObject("streamingData")
+            ?: throw IOException("No streamingData available")
+
+        var anyEstimated = false
+
+        fun resolveBytes(obj: JSONObject, fallbackDurationSec: Int): Long {
+            val exact = obj.optString("contentLength").toLongOrNull()
+            if (exact != null && exact > 0L) return exact
+            val durMs = obj.optString("approxDurationMs").toLongOrNull()
+                ?: (fallbackDurationSec * 1000L)
+            val bitrate = obj.optLong("bitrate", obj.optLong("averageBitrate", 0L))
+            if (durMs > 0L && bitrate > 0L) {
+                anyEstimated = true
+                return (bitrate * durMs) / 8_000L
+            }
+            return -1L
+        }
+
+        // Best audio size (prefer audio/mp4)
+        var bestAudioBytes = -1L
+        var bestAudioScore = -1
+        val adaptive = streaming.optJSONArray("adaptiveFormats")
+        if (adaptive != null) {
+            for (i in 0 until adaptive.length()) {
+                val obj = adaptive.optJSONObject(i) ?: continue
+                val mime = obj.optString("mimeType")
+                if (!mime.startsWith("audio/", ignoreCase = true)) continue
+                val size = resolveBytes(obj, durationSec)
+                if (size <= 0L) continue
+                val score = if (mime.contains("mp4", ignoreCase = true)) 2 else 1
+                if (score > bestAudioScore || (score == bestAudioScore && size > bestAudioBytes)) {
+                    bestAudioScore = score
+                    bestAudioBytes = size
+                }
+            }
+        }
+
+        // Collect combined total bytes per video height bucket
+        data class HeightEntry(val height: Int, val totalBytes: Long, val isMp4: Boolean)
+        val entries = mutableListOf<HeightEntry>()
+
+        // Progressive formats already include audio + video
+        val progressive = streaming.optJSONArray("formats")
+        if (progressive != null) {
+            for (i in 0 until progressive.length()) {
+                val obj = progressive.optJSONObject(i) ?: continue
+                val mime = obj.optString("mimeType")
+                if (!mime.startsWith("video/", ignoreCase = true)) continue
+                val height = obj.optInt("height", 0)
+                val size = resolveBytes(obj, durationSec)
+                if (height > 0 && size > 0L) {
+                    entries.add(HeightEntry(height, size, mime.contains("mp4", ignoreCase = true)))
+                }
+            }
+        }
+
+        // Adaptive video-only formats -> add best audio size for real total download MB
+        if (adaptive != null) {
+            val audioOverhead = if (bestAudioBytes > 0L) bestAudioBytes else 0L
+            for (i in 0 until adaptive.length()) {
+                val obj = adaptive.optJSONObject(i) ?: continue
+                val mime = obj.optString("mimeType")
+                if (!mime.startsWith("video/", ignoreCase = true)) continue
+                val height = obj.optInt("height", 0)
+                val vSize = resolveBytes(obj, durationSec)
+                if (height > 0 && vSize > 0L) {
+                    entries.add(
+                        HeightEntry(
+                            height = height,
+                            totalBytes = vSize + audioOverhead,
+                            isMp4 = mime.contains("mp4", ignoreCase = true)
+                        )
+                    )
+                }
+            }
+        }
+
+        val sizes = linkedMapOf<VideoQuality, Long>()
+
+        fun pickForTargetHeight(targetHeight: Int): Long? {
+            val exact = entries.filter { it.height == targetHeight }
+            if (exact.isNotEmpty()) {
+                return exact.maxWithOrNull(compareBy<HeightEntry> { it.isMp4 }.thenBy { it.totalBytes })?.totalBytes
+            }
+            val lower = entries.filter { it.height in 1..targetHeight }
+            return lower.maxWithOrNull(compareBy<HeightEntry> { it.height }.thenBy { it.isMp4 }.thenBy { it.totalBytes })?.totalBytes
+        }
+
+        val bestEntry = entries.maxWithOrNull(compareBy<HeightEntry> { it.height }.thenBy { it.isMp4 }.thenBy { it.totalBytes })
+        bestEntry?.let { sizes[VideoQuality.BEST] = it.totalBytes }
+        pickForTargetHeight(1080)?.let { sizes[VideoQuality.Q1080] = it }
+        pickForTargetHeight(720)?.let { sizes[VideoQuality.Q720] = it }
+        pickForTargetHeight(480)?.let { sizes[VideoQuality.Q480] = it }
+
+        if (sizes.isEmpty() && bestAudioBytes <= 0L) {
+            throw IOException("No stream sizes found")
+        }
+
+        YouTubeFormatSizes(
+            videoSizes = sizes,
+            audioSizeBytes = bestAudioBytes,
+            durationSeconds = durationSec,
+            estimated = anyEstimated
         )
     }
 

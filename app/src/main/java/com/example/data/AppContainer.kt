@@ -32,10 +32,10 @@ class AppContainer(context: Context) {
 
     val database: ClipFetchDatabase = ClipFetchDatabase.getInstance(appContext)
     val preferencesRepository: PreferencesRepository = PreferencesRepository(appContext)
-    val mediaInspector: MediaInspector = MediaInspector(okHttpClient, moshi)
+    val freeYouTubeExtractor: FreeYouTubeExtractor = FreeYouTubeExtractor(okHttpClient)
+    val mediaInspector: MediaInspector = MediaInspector(okHttpClient, moshi, freeYouTubeExtractor)
     val companionClient: CompanionServerClient = CompanionServerClient(okHttpClient, moshi)
     val customProviderEngine: CustomProviderEngine = CustomProviderEngine(okHttpClient)
-    val freeYouTubeExtractor: FreeYouTubeExtractor = FreeYouTubeExtractor(okHttpClient)
     val folderScanner: DownloadedFolderScanner = DownloadedFolderScanner(appContext)
     val downloadEngine: DownloadEngine = DownloadEngine(
         context = appContext,

@@ -103,6 +103,37 @@ class DownloadRepository(
 
     fun supportsFreeDirect(url: String): Boolean = freeYouTubeExtractor.supportsUrl(url)
 
+    /**
+     * Checks if the same video/URL + format is already queued, actively downloading, or saved.
+     * Prevents duplicate auto-starts when the same link is pasted, inspected, or shared again.
+     */
+    suspend fun findDuplicateDownload(
+        url: String,
+        format: DownloadFormat
+    ): DownloadItemEntity? {
+        val targetVideoId = freeYouTubeExtractor.extractVideoId(url)
+        val normalizedTarget = normalizeUrlForDedup(url)
+        val activeOrDoneStatuses = setOf(
+            DownloadStatus.SUBMITTING.name,
+            DownloadStatus.PROCESSING.name,
+            DownloadStatus.DOWNLOADING.name,
+            DownloadStatus.QUEUED_CLI.name,
+            DownloadStatus.COMPLETED.name
+        )
+        return dao.getAllSnapshot().firstOrNull { existing ->
+            if (existing.status !in activeOrDoneStatuses) return@firstOrNull false
+            if (!existing.format.equals(format.name, ignoreCase = true)) return@firstOrNull false
+            val existingVideoId = freeYouTubeExtractor.extractVideoId(existing.canonicalUrl)
+                ?: freeYouTubeExtractor.extractVideoId(existing.url)
+            (targetVideoId != null && targetVideoId == existingVideoId) ||
+                normalizeUrlForDedup(existing.canonicalUrl) == normalizedTarget ||
+                normalizeUrlForDedup(existing.url) == normalizedTarget
+        }
+    }
+
+    private fun normalizeUrlForDedup(raw: String): String =
+        raw.trim().trimEnd('/').lowercase()
+
     suspend fun restoreDefaultProviders(): Int {
         val existingNames = providerDao.getAll().map { it.name }.toSet()
         val missing = DefaultProvidersCatalog.defaultProviders().filterNot { it.name in existingNames }
@@ -269,17 +300,20 @@ class DownloadRepository(
         channelTargetTab: String,
         options: DownloadOptions,
         serverUrl: String,
-        apiToken: String
-    ): Int = startBulkBatchReturningIds(urls, channelTargetTab, options, serverUrl, apiToken).size
+        apiToken: String,
+        skipDuplicates: Boolean = true
+    ): Int = startBulkBatchReturningIds(urls, channelTargetTab, options, serverUrl, apiToken, skipDuplicates).size
 
     suspend fun startBulkBatchReturningIds(
         urls: List<String>,
         channelTargetTab: String,
         options: DownloadOptions,
         serverUrl: String,
-        apiToken: String
+        apiToken: String,
+        skipDuplicates: Boolean = true
     ): List<Long> {
         val ids = mutableListOf<Long>()
+        val seenInBatch = mutableSetOf<String>()
         for (raw in urls) {
             val parsed = UrlParserAndCommandBuilder.parseLink(raw) ?: continue
             val resolvedUrl = if (parsed.linkType == LinkType.YOUTUBE_CHANNEL || parsed.linkType == LinkType.YOUTUBE_CHANNEL_SHORTS) {
@@ -287,6 +321,9 @@ class DownloadRepository(
             } else {
                 parsed.canonicalUrl
             }
+            val batchKey = freeYouTubeExtractor.extractVideoId(resolvedUrl) ?: normalizeUrlForDedup(resolvedUrl)
+            if (!seenInBatch.add(batchKey)) continue
+            if (skipDuplicates && findDuplicateDownload(resolvedUrl, options.format) != null) continue
             val resolvedType = if (resolvedUrl.endsWith("/shorts", ignoreCase = true) && parsed.linkType == LinkType.YOUTUBE_CHANNEL) {
                 LinkType.YOUTUBE_CHANNEL_SHORTS
             } else {

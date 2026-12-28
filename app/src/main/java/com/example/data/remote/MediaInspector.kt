@@ -23,7 +23,8 @@ data class YouTubeOEmbedResponse(
 
 class MediaInspector(
     private val okHttpClient: OkHttpClient,
-    private val moshi: Moshi
+    private val moshi: Moshi,
+    private val freeYouTubeExtractor: FreeYouTubeExtractor? = null
 ) {
     private val oEmbedAdapter = moshi.adapter(YouTubeOEmbedResponse::class.java)
 
@@ -40,7 +41,7 @@ class MediaInspector(
         }
     }
 
-    private fun inspectYouTube(parsed: com.example.domain.ParsedLink): Result<InspectedMedia> {
+    private suspend fun inspectYouTube(parsed: com.example.domain.ParsedLink): Result<InspectedMedia> {
         val encoded = URLEncoder.encode(parsed.canonicalUrl, StandardCharsets.UTF_8.name())
         val oEmbedUrl = "https://www.youtube.com/oembed?url=$encoded&format=json"
 
@@ -70,6 +71,16 @@ class MediaInspector(
         val resolvedAuthor = oEmbed?.authorName?.takeIf { it.isNotBlank() } ?: "YouTube"
         val resolvedThumb = oEmbed?.thumbnailUrl?.takeIf { it.isNotBlank() } ?: parsed.thumbnailUrl
 
+        val extractor = freeYouTubeExtractor
+        val sizeInfo = if (
+            extractor != null &&
+            (parsed.linkType == LinkType.YOUTUBE_VIDEO || parsed.linkType == LinkType.YOUTUBE_SHORT)
+        ) {
+            runCatching { extractor.fetchFormatSizes(parsed.canonicalUrl).getOrNull() }.getOrNull()
+        } else {
+            null
+        }
+
         return Result.success(
             InspectedMedia(
                 originalUrl = parsed.normalizedUrl,
@@ -80,8 +91,13 @@ class MediaInspector(
                 linkType = parsed.linkType,
                 videoId = parsed.videoId,
                 playlistId = parsed.playlistId,
+                contentLengthBytes = sizeInfo?.videoSizes?.get(com.example.data.model.VideoQuality.BEST) ?: -1L,
                 fileNameSuggestion = UrlParserAndCommandBuilder.sanitizeFileName(resolvedTitle),
-                metadataLoadedFromNetwork = oEmbed != null
+                metadataLoadedFromNetwork = oEmbed != null || sizeInfo != null,
+                durationSeconds = sizeInfo?.durationSeconds ?: 0,
+                qualitySizes = sizeInfo?.videoSizes.orEmpty(),
+                audioSizeBytes = sizeInfo?.audioSizeBytes ?: -1L,
+                qualitySizesEstimated = sizeInfo?.estimated ?: false
             )
         )
     }
@@ -132,7 +148,13 @@ class MediaInspector(
                 contentLengthBytes = contentLength,
                 mimeType = contentType,
                 fileNameSuggestion = UrlParserAndCommandBuilder.sanitizeFileName(displayTitle),
-                metadataLoadedFromNetwork = probeResult != null
+                metadataLoadedFromNetwork = probeResult != null,
+                qualitySizes = if (contentLength > 0L && resolvedType != LinkType.DIRECT_AUDIO) {
+                    mapOf(com.example.data.model.VideoQuality.BEST to contentLength)
+                } else {
+                    emptyMap()
+                },
+                audioSizeBytes = if (contentLength > 0L && resolvedType == LinkType.DIRECT_AUDIO) contentLength else -1L
             )
         )
     }

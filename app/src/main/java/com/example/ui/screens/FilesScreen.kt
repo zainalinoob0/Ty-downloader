@@ -21,8 +21,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -67,6 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.LocalDownloadedFile
+import com.example.data.model.PlayableMediaItem
 import com.example.domain.UrlParserAndCommandBuilder
 import com.example.ui.components.AndroidIntentHelpers
 import com.example.ui.components.LocalBannerImage
@@ -87,6 +88,7 @@ fun FilesScreen(
     isScanning: Boolean,
     onRefresh: () -> Unit,
     onDeleteFile: (LocalDownloadedFile) -> Unit,
+    onPlayOffline: (List<PlayableMediaItem>, Int) -> Unit,
     onGoToFetch: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -105,6 +107,21 @@ fun FilesScreen(
             }
             val matchesSearch = search.isBlank() || file.displayName.contains(search, ignoreCase = true)
             matchesFilter && matchesSearch
+        }
+    }
+
+    val playableFiles = remember(filtered) {
+        filtered.map { file ->
+            PlayableMediaItem(
+                id = "file_${file.id}",
+                title = file.displayName,
+                subtitle = "${file.extension} · ${UrlParserAndCommandBuilder.formatBytes(file.sizeBytes)}",
+                uri = file.uri,
+                mimeType = file.mimeType,
+                isShort = file.displayName.contains("short", ignoreCase = true),
+                isAudio = file.isAudio,
+                sizeBytes = file.sizeBytes
+            )
         }
     }
 
@@ -289,10 +306,10 @@ fun FilesScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    items(filtered, key = { it.id }) { file ->
+                    itemsIndexed(filtered, key = { _, file -> file.id }) { index, file ->
                         FileGridCard(
                             file = file,
-                            onPlay = { AndroidIntentHelpers.openLocalMedia(context, file.uri, file.mimeType) },
+                            onPlay = { onPlayOffline(playableFiles, index) },
                             onShare = { AndroidIntentHelpers.shareLocalFile(context, file.uri, file.mimeType, file.displayName) },
                             onDelete = { pendingDelete = file }
                         )
@@ -304,10 +321,10 @@ fun FilesScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    items(filtered, key = { it.id }) { file ->
+                    itemsIndexed(filtered, key = { _, file -> file.id }) { index, file ->
                         FileListCard(
                             file = file,
-                            onPlay = { AndroidIntentHelpers.openLocalMedia(context, file.uri, file.mimeType) },
+                            onPlay = { onPlayOffline(playableFiles, index) },
                             onShare = { AndroidIntentHelpers.shareLocalFile(context, file.uri, file.mimeType, file.displayName) },
                             onDelete = { pendingDelete = file }
                         )

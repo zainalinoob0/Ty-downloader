@@ -69,7 +69,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.DownloadItemEntity
+import com.example.data.model.DownloadFormat
 import com.example.data.model.DownloadStatus
+import com.example.data.model.LinkType
+import com.example.data.model.PlayableMediaItem
 import com.example.data.model.ServerHealth
 import com.example.data.model.ServerHealthState
 import com.example.domain.UrlParserAndCommandBuilder
@@ -102,6 +105,7 @@ fun LibraryScreen(
     onSendToServer: (DownloadItemEntity) -> Unit,
     onCopyCommand: (String) -> Unit,
     onDelete: (Long) -> Unit,
+    onPlayOffline: (List<PlayableMediaItem>, Int) -> Unit,
     onGoToFetch: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -129,6 +133,24 @@ fun LibraryScreen(
         items.firstOrNull { it.id == selectedItemId }
     }
 
+    val playableCompleted = remember(filteredItems, items) {
+        val source = filteredItems.filter { it.statusEnum() == DownloadStatus.COMPLETED && !it.localUri.isNullOrBlank() }
+            .ifEmpty { items.filter { it.statusEnum() == DownloadStatus.COMPLETED && !it.localUri.isNullOrBlank() } }
+        source.mapNotNull { it.toPlayableItemOrNull() }
+    }
+
+    val playItemOffline: (DownloadItemEntity) -> Unit = { target ->
+        val playable = target.toPlayableItemOrNull()
+        if (playable != null) {
+            val idx = playableCompleted.indexOfFirst { it.id == playable.id }
+            if (idx >= 0) {
+                onPlayOffline(playableCompleted, idx)
+            } else {
+                onPlayOffline(listOf(playable), 0)
+            }
+        }
+    }
+
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val isExpanded = maxWidth >= 840.dp
 
@@ -148,6 +170,7 @@ fun LibraryScreen(
                     onRetryFreeDirect = onRetryFreeDirect,
                     onCopyCommand = onCopyCommand,
                     onDelete = onDelete,
+                    onPlayOffline = playItemOffline,
                     onGoToFetch = onGoToFetch,
                     modifier = Modifier
                         .weight(1f)
@@ -173,7 +196,8 @@ fun LibraryScreen(
                             },
                             onSendToServer = { onSendToServer(selectedItem) },
                             onCopyCommand = onCopyCommand,
-                            onOpenLocal = {
+                            onOpenLocal = { playItemOffline(selectedItem) },
+                            onOpenLocalExternal = {
                                 selectedItem.localUri?.let { uri ->
                                     AndroidIntentHelpers.openLocalMedia(context, uri, selectedItem.mimeType)
                                 }
@@ -220,6 +244,7 @@ fun LibraryScreen(
                 onRetryFreeDirect = onRetryFreeDirect,
                 onCopyCommand = onCopyCommand,
                 onDelete = onDelete,
+                onPlayOffline = playItemOffline,
                 onGoToFetch = onGoToFetch,
                 modifier = Modifier.fillMaxSize()
             )
@@ -241,6 +266,10 @@ fun LibraryScreen(
                         onSendToServer = { onSendToServer(selectedItem) },
                         onCopyCommand = onCopyCommand,
                         onOpenLocal = {
+                            onSelectDetail(null)
+                            playItemOffline(selectedItem)
+                        },
+                        onOpenLocalExternal = {
                             selectedItem.localUri?.let { uri ->
                                 AndroidIntentHelpers.openLocalMedia(context, uri, selectedItem.mimeType)
                             }
@@ -279,6 +308,7 @@ private fun LibraryListPane(
     onRetryFreeDirect: (DownloadItemEntity) -> Unit,
     onCopyCommand: (String) -> Unit,
     onDelete: (Long) -> Unit,
+    onPlayOffline: (DownloadItemEntity) -> Unit,
     onGoToFetch: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -366,6 +396,7 @@ private fun LibraryListPane(
                         onCopyCommand = {
                             if (item.generatedCommand.isNotBlank()) onCopyCommand(item.generatedCommand)
                         },
+                        onPlayOffline = { onPlayOffline(item) },
                         onDelete = { onDelete(item.id) }
                     )
                 }
@@ -383,6 +414,7 @@ private fun LibraryItemCard(
     onRetry: () -> Unit,
     onRetryFreeDirect: () -> Unit,
     onCopyCommand: () -> Unit,
+    onPlayOffline: () -> Unit,
     onDelete: () -> Unit
 ) {
     val status = item.statusEnum()
@@ -532,7 +564,7 @@ private fun LibraryItemCard(
                     DownloadStatus.COMPLETED -> {
                         if (!item.localUri.isNullOrBlank()) {
                             IconButton(
-                                onClick = { AndroidIntentHelpers.openLocalMedia(context, item.localUri, item.mimeType) },
+                                onClick = onPlayOffline,
                                 modifier = Modifier.testTag("open_item_${item.id}")
                             ) {
                                 Icon(Icons.Rounded.PlayArrow, contentDescription = stringResource(R.string.cd_open_file))
@@ -618,6 +650,7 @@ private fun ItemDetailContent(
     onSendToServer: () -> Unit,
     onCopyCommand: (String) -> Unit,
     onOpenLocal: () -> Unit,
+    onOpenLocalExternal: () -> Unit,
     onShareFile: () -> Unit,
     onOpenExternal: () -> Unit,
     onDelete: () -> Unit
@@ -704,7 +737,15 @@ private fun ItemDetailContent(
                 ) {
                     Icon(Icons.Rounded.PlayArrow, contentDescription = null)
                     Spacer(Modifier.width(6.dp))
-                    Text("Open / Play")
+                    Text("Play Offline")
+                }
+                FilledTonalButton(
+                    onClick = onOpenLocalExternal,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("detail_open_external_player_button")
+                ) {
+                    Icon(Icons.Rounded.OpenInNew, contentDescription = "Open in external player")
                 }
                 FilledTonalButton(
                     onClick = onShareFile,
@@ -874,4 +915,21 @@ private fun EmptyLibraryState(
             }
         }
     }
+}
+
+private fun DownloadItemEntity.toPlayableItemOrNull(): PlayableMediaItem? {
+    val uri = localUri?.takeIf { it.isNotBlank() } ?: return null
+    val isAudio = formatEnum() == DownloadFormat.MP3 || mimeType?.startsWith("audio/", ignoreCase = true) == true
+    val isShort = linkTypeEnum() == LinkType.YOUTUBE_SHORT
+    return PlayableMediaItem(
+        id = "lib_$id",
+        title = title,
+        subtitle = "$author · ${formatEnum().extension.uppercase()}${if (!isAudio) " ${qualityEnum().label}" else ""}",
+        uri = uri,
+        mimeType = mimeType,
+        isShort = isShort,
+        isAudio = isAudio,
+        sizeBytes = totalBytes,
+        thumbnailUrl = thumbnailUrl
+    )
 }

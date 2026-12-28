@@ -108,6 +108,7 @@ import com.example.ui.components.LinkTypeBadge
 import com.example.ui.components.LocalBannerImage
 import com.example.ui.components.MediaThumbnail
 import com.example.ui.components.ServerStatusChip
+import com.example.ui.components.formatDurationMs
 import com.example.ui.linkTypeEnum
 import com.example.ui.statusEnum
 import com.example.ui.theme.HeroDarkScrimEnd
@@ -141,8 +142,10 @@ fun FetchScreen(
     onStartBulkDownload: () -> Unit,
     onSaveBulkCli: () -> Unit,
     autoDownloadAfterSelect: Boolean,
+    skipDuplicateDownloads: Boolean,
     freeDirectEnabled: Boolean,
     onAutoDownloadChanged: (Boolean) -> Unit,
+    onSkipDuplicatesChanged: (Boolean) -> Unit,
     onCancelItem: (Long) -> Unit,
     onCancelAll: () -> Unit,
     onRetryItem: (DownloadItemEntity) -> Unit,
@@ -234,7 +237,9 @@ fun FetchScreen(
                         onSaveBulkCli()
                     },
                     autoDownloadAfterSelect = autoDownloadAfterSelect,
-                    onAutoDownloadChanged = onAutoDownloadChanged
+                    onAutoDownloadChanged = onAutoDownloadChanged,
+                    skipDuplicateDownloads = skipDuplicateDownloads,
+                    onSkipDuplicatesChanged = onSkipDuplicatesChanged
                 )
             }
 
@@ -492,7 +497,9 @@ private fun LinkInputCard(
     onStartBulkDownload: () -> Unit,
     onSaveBulkCli: () -> Unit,
     autoDownloadAfterSelect: Boolean,
-    onAutoDownloadChanged: (Boolean) -> Unit
+    onAutoDownloadChanged: (Boolean) -> Unit,
+    skipDuplicateDownloads: Boolean,
+    onSkipDuplicatesChanged: (Boolean) -> Unit
 ) {
     val isLoading = fetchState.inspectState is InspectUiState.Loading
     val detectedCount = fetchState.bulkUrlsDetected.size
@@ -595,6 +602,36 @@ private fun LinkInputCard(
                     checked = autoDownloadAfterSelect,
                     onCheckedChange = onAutoDownloadChanged,
                     modifier = Modifier.testTag("auto_download_switch")
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                    .clickable { onSkipDuplicatesChanged(!skipDuplicateDownloads) }
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Skip duplicate downloads",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    Text(
+                        text = if (skipDuplicateDownloads) "Blocks re-queueing the same video & format" else "Allows downloading the same link multiple times",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Switch(
+                    checked = skipDuplicateDownloads,
+                    onCheckedChange = onSkipDuplicatesChanged,
+                    modifier = Modifier.testTag("skip_duplicates_switch")
                 )
             }
 
@@ -970,11 +1007,19 @@ private fun InspectedMediaCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     if (media.contentLengthBytes > 0L) {
+                        val prefix = if (media.qualitySizesEstimated) "~" else ""
                         Text(
-                            text = "· ${UrlParserAndCommandBuilder.formatBytes(media.contentLengthBytes)}",
+                            text = "· $prefix${UrlParserAndCommandBuilder.formatBytes(media.contentLengthBytes)}",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.secondary,
                             fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    if (media.durationSeconds > 0) {
+                        Text(
+                            text = "· ${formatDurationMs(media.durationSeconds * 1000L)}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
@@ -985,12 +1030,22 @@ private fun InspectedMediaCard(
             // Format selection
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Format & Quality", style = MaterialTheme.typography.labelLarge)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val sizePrefix = if (media.qualitySizesEstimated) "~" else ""
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     DownloadFormat.entries.forEach { fmt ->
+                        val fmtBytes = media.sizeBytesFor(fmt, options.quality)
+                        val fmtLabel = if (fmtBytes > 0L) {
+                            "${fmt.label} · $sizePrefix${UrlParserAndCommandBuilder.formatBytes(fmtBytes)}"
+                        } else {
+                            fmt.label
+                        }
                         FilterChip(
                             selected = options.format == fmt,
                             onClick = { onFormatChanged(fmt) },
-                            label = { Text(fmt.label) },
+                            label = { Text(fmtLabel, maxLines = 1) },
                             leadingIcon = {
                                 Icon(
                                     imageVector = if (fmt == DownloadFormat.MP4) Icons.Rounded.VideoFile else Icons.Rounded.AudioFile,
@@ -1009,13 +1064,46 @@ private fun InspectedMediaCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         VideoQuality.entries.forEach { q ->
+                            val qBytes = media.qualitySizes[q] ?: -1L
+                            val qLabel = if (qBytes > 0L) {
+                                "${q.label} · $sizePrefix${UrlParserAndCommandBuilder.formatBytes(qBytes)}"
+                            } else {
+                                q.label
+                            }
                             FilterChip(
                                 selected = options.quality == q,
                                 onClick = { onQualityChanged(q) },
-                                label = { Text(q.label) },
+                                label = { Text(qLabel, maxLines = 1) },
                                 modifier = Modifier.testTag("quality_chip_${q.name.lowercase()}")
                             )
                         }
+                    }
+                }
+
+                val selectedTotalBytes = media.sizeBytesFor(options.format, options.quality)
+                if (selectedTotalBytes > 0L || media.durationSeconds > 0) {
+                    val summaryParts = buildList {
+                        if (selectedTotalBytes > 0L) {
+                            val kind = if (media.qualitySizesEstimated) "Est. total" else "Total size"
+                            add("$kind: $sizePrefix${UrlParserAndCommandBuilder.formatBytes(selectedTotalBytes)}")
+                        }
+                        if (media.durationSeconds > 0) {
+                            add("Duration ${formatDurationMs(media.durationSeconds * 1000L)}")
+                        }
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("selected_size_summary")
+                    ) {
+                        Text(
+                            text = summaryParts.joinToString(" · "),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        )
                     }
                 }
 

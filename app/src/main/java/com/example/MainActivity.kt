@@ -9,6 +9,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -56,6 +57,7 @@ import androidx.navigation.compose.rememberNavController
 import com.example.ui.ClipFetchViewModel
 import com.example.ui.UiEvent
 import com.example.ui.components.ClipFetchRoutes
+import com.example.ui.components.OfflineVideoPlayerOverlay
 import com.example.ui.screens.FetchScreen
 import com.example.ui.screens.FilesScreen
 import com.example.ui.screens.LibraryScreen
@@ -173,6 +175,7 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
     val serverHealth by viewModel.serverHealth.collectAsStateWithLifecycle()
     val checkingProviderIds by viewModel.checkingProviderIds.collectAsStateWithLifecycle()
     val isCheckingAllProviders by viewModel.isCheckingAllProviders.collectAsStateWithLifecycle()
+    val playerState by viewModel.playerState.collectAsStateWithLifecycle()
 
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: ClipFetchRoutes.FETCH
@@ -211,8 +214,9 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
         }
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val useNavRail = maxWidth >= 600.dp
+    Box(modifier = Modifier.fillMaxSize()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val useNavRail = maxWidth >= 600.dp
 
         Scaffold(
             contentWindowInsets = WindowInsets.safeDrawing,
@@ -305,8 +309,10 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
                             onStartBulkDownload = viewModel::startBulkDownload,
                             onSaveBulkCli = viewModel::saveBulkCliAndCopy,
                             autoDownloadAfterSelect = preferences.autoDownloadAfterSelect,
+                            skipDuplicateDownloads = preferences.skipDuplicateDownloads,
                             freeDirectEnabled = preferences.freeDirectEnabled,
                             onAutoDownloadChanged = viewModel::saveAutoDownloadAfterSelect,
+                            onSkipDuplicatesChanged = viewModel::saveSkipDuplicateDownloads,
                             onCancelItem = viewModel::cancelItem,
                             onCancelAll = viewModel::cancelAllDownloads,
                             onRetryItem = viewModel::retryItem,
@@ -332,6 +338,7 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
                             onSendToServer = viewModel::sendQueuedItemToKeyCut,
                             onCopyCommand = { cmd -> viewModel.copyArbitraryText("KeyCut Command", cmd) },
                             onDelete = viewModel::deleteItem,
+                            onPlayOffline = viewModel::openPlayer,
                             onGoToFetch = { navigateTo(ClipFetchRoutes.FETCH) }
                         )
                     }
@@ -343,6 +350,7 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
                             isScanning = isScanningFolder,
                             onRefresh = viewModel::refreshDownloadedFolder,
                             onDeleteFile = viewModel::deleteDownloadedFile,
+                            onPlayOffline = viewModel::openPlayer,
                             onGoToFetch = { navigateTo(ClipFetchRoutes.FETCH) }
                         )
                     }
@@ -387,12 +395,23 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
                             onDefaultNumberPlaylistChanged = viewModel::saveDefaultNumberPlaylist,
                             onAutoInspectOnShareChanged = viewModel::saveAutoInspectOnShare,
                             onAutoDownloadChanged = viewModel::saveAutoDownloadAfterSelect,
+                            onSkipDuplicatesChanged = viewModel::saveSkipDuplicateDownloads,
                             onThemeModeChanged = viewModel::saveThemeMode,
                             onClearHistory = viewModel::clearAllHistory
                         )
                     }
                 }
             }
+        }
+        }
+
+        playerState?.let { (playlist, startIndex) ->
+            OfflineVideoPlayerOverlay(
+                playlist = playlist,
+                initialIndex = startIndex,
+                onClose = viewModel::closePlayer,
+                modifier = Modifier.fillMaxSize()
+            )
         }
     }
 }

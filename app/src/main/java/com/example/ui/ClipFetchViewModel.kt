@@ -16,6 +16,7 @@ import com.example.data.model.DownloadStatus
 import com.example.data.model.InspectedMedia
 import com.example.data.model.LinkType
 import com.example.data.model.LocalApiServerStatus
+import com.example.data.model.PlayableMediaItem
 import com.example.data.model.ServerHealth
 import com.example.data.model.ServerHealthState
 import com.example.data.model.ThemeMode
@@ -134,8 +135,23 @@ class ClipFetchViewModel(
     private val _isCheckingAllProviders = MutableStateFlow(false)
     val isCheckingAllProviders: StateFlow<Boolean> = _isCheckingAllProviders.asStateFlow()
 
+    private val _playerState = MutableStateFlow<Pair<List<PlayableMediaItem>, Int>?>(null)
+    val playerState: StateFlow<Pair<List<PlayableMediaItem>, Int>?> = _playerState.asStateFlow()
+
     private val _events = MutableSharedFlow<UiEvent>()
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
+
+    private var lastAutoStartedKey: String? = null
+    private var lastAutoStartedAtMs: Long = 0L
+
+    fun openPlayer(playlist: List<PlayableMediaItem>, startIndex: Int) {
+        if (playlist.isEmpty()) return
+        _playerState.value = playlist to startIndex.coerceIn(0, playlist.lastIndex)
+    }
+
+    fun closePlayer() {
+        _playerState.value = null
+    }
 
     init {
         viewModelScope.launch {
@@ -269,6 +285,12 @@ class ClipFetchViewModel(
                     }
                     if (prefs.externalApiAutoStart) {
                         val opts = _fetchState.value.options
+                        if (prefs.skipDuplicateDownloads && isRapidDuplicateOrExisting(media.canonicalUrl, opts.format)) {
+                            _events.emit(UiEvent.ShowMessage("Skipped duplicate — already downloading or saved"))
+                            _events.emit(UiEvent.SwitchToLibrary)
+                            return@fold
+                        }
+                        markAutoStarted(media.canonicalUrl, opts.format)
                         val canFreeDirect = prefs.freeDirectEnabled && repository.supportsFreeDirect(media.canonicalUrl)
                         val hasUpstream = repository.hasEnabledLocalProvider() || prefs.companionServerUrl.isNotBlank() || canFreeDirect
                         when {
@@ -307,6 +329,7 @@ class ClipFetchViewModel(
             }
             return
         }
+        if (_fetchState.value.inspectState is InspectUiState.Loading) return
         viewModelScope.launch {
             _fetchState.update { it.copy(inspectState = InspectUiState.Loading) }
             val result = repository.inspectLink(raw)
@@ -326,6 +349,11 @@ class ClipFetchViewModel(
                     }
                     val prefs = repository.preferencesFlow.first()
                     if (prefs.autoDownloadAfterSelect) {
+                        if (prefs.skipDuplicateDownloads && isRapidDuplicateOrExisting(media.canonicalUrl, updatedOptions.format)) {
+                            _events.emit(UiEvent.ShowMessage("Already downloading or saved — duplicate skipped"))
+                            return@fold
+                        }
+                        markAutoStarted(media.canonicalUrl, updatedOptions.format)
                         val canFreeDirect = prefs.freeDirectEnabled && repository.supportsFreeDirect(media.canonicalUrl)
                         val hasUpstream = repository.hasEnabledLocalProvider() || prefs.companionServerUrl.isNotBlank() || canFreeDirect
                         when {
@@ -427,10 +455,17 @@ class ClipFetchViewModel(
                     channelTargetTab = state.channelTargetTab,
                     options = state.options,
                     serverUrl = prefs.companionServerUrl,
-                    apiToken = prefs.apiToken
+                    apiToken = prefs.apiToken,
+                    skipDuplicates = prefs.skipDuplicateDownloads
                 )
-                _events.emit(UiEvent.ShowMessage("Queued $count bulk download(s)"))
-                _events.emit(UiEvent.SwitchToLibrary)
+                val skipped = (urls.size - count).coerceAtLeast(0)
+                val msg = when {
+                    count == 0 && skipped > 0 -> "All $skipped link(s) are already downloading or saved"
+                    skipped > 0 -> "Queued $count download(s) · skipped $skipped duplicate(s)"
+                    else -> "Queued $count bulk download(s)"
+                }
+                _events.emit(UiEvent.ShowMessage(msg))
+                if (count > 0) _events.emit(UiEvent.SwitchToLibrary)
             } finally {
                 _fetchState.update { it.copy(isSubmittingAction = false) }
             }
@@ -940,6 +975,32 @@ class ClipFetchViewModel(
                 )
             )
         }
+    }
+
+    fun saveSkipDuplicateDownloads(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.saveSkipDuplicateDownloads(enabled)
+            _events.emit(
+                UiEvent.ShowMessage(
+                    if (enabled) "Duplicate auto-downloads will be skipped"
+                    else "Duplicate downloads allowed"
+                )
+            )
+        }
+    }
+
+    private suspend fun isRapidDuplicateOrExisting(canonicalUrl: String, format: DownloadFormat): Boolean {
+        val key = "${canonicalUrl.trim().lowercase()}|${format.name}"
+        val now = System.currentTimeMillis()
+        if (key == lastAutoStartedKey && (now - lastAutoStartedAtMs) < 4_000L) {
+            return true
+        }
+        return repository.findDuplicateDownload(canonicalUrl, format) != null
+    }
+
+    private fun markAutoStarted(canonicalUrl: String, format: DownloadFormat) {
+        lastAutoStartedKey = "${canonicalUrl.trim().lowercase()}|${format.name}"
+        lastAutoStartedAtMs = System.currentTimeMillis()
     }
 
     fun saveDefaultFormat(format: DownloadFormat) {

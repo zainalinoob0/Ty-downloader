@@ -12,6 +12,9 @@ interface DownloadItemDao {
     @Query("SELECT * FROM download_items ORDER BY createdAt DESC")
     fun observeAll(): Flow<List<DownloadItemEntity>>
 
+    @Query("SELECT * FROM download_items ORDER BY createdAt DESC")
+    suspend fun getAllSnapshot(): List<DownloadItemEntity>
+
     @Query("SELECT * FROM download_items WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): DownloadItemEntity?
 

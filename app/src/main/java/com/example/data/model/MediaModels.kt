@@ -105,7 +105,32 @@ data class InspectedMedia(
     val contentLengthBytes: Long = -1L,
     val mimeType: String? = null,
     val fileNameSuggestion: String? = null,
-    val metadataLoadedFromNetwork: Boolean = false
+    val metadataLoadedFromNetwork: Boolean = false,
+    val durationSeconds: Int = 0,
+    val qualitySizes: Map<VideoQuality, Long> = emptyMap(),
+    val audioSizeBytes: Long = -1L,
+    val qualitySizesEstimated: Boolean = false
+) {
+    fun sizeBytesFor(format: DownloadFormat, quality: VideoQuality): Long {
+        return when (format) {
+            DownloadFormat.MP3 -> audioSizeBytes
+            DownloadFormat.MP4 -> qualitySizes[quality]
+                ?: qualitySizes[VideoQuality.BEST]
+                ?: contentLengthBytes
+        }
+    }
+}
+
+data class PlayableMediaItem(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val uri: String,
+    val mimeType: String? = null,
+    val isShort: Boolean = false,
+    val isAudio: Boolean = false,
+    val sizeBytes: Long = -1L,
+    val thumbnailUrl: String? = null
 )
 
 data class AppPreferences(
@@ -127,6 +152,7 @@ data class AppPreferences(
     val localApiServerPort: Int = DEFAULT_LOCAL_API_PORT,
     val localApiServerAllowLan: Boolean = false,
     val freeDirectEnabled: Boolean = true,
+    val skipDuplicateDownloads: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM
 ) {
     companion object {

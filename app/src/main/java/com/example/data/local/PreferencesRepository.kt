@@ -45,6 +45,7 @@ class PreferencesRepository(private val context: Context) {
         val LOCAL_API_SERVER_PORT = intPreferencesKey("local_api_server_port")
         val LOCAL_API_SERVER_ALLOW_LAN = booleanPreferencesKey("local_api_server_allow_lan")
         val FREE_DIRECT_ENABLED = booleanPreferencesKey("free_direct_enabled")
+        val SKIP_DUPLICATE_DOWNLOADS = booleanPreferencesKey("skip_duplicate_downloads")
         val THEME_MODE = stringPreferencesKey("theme_mode")
     }
 
@@ -77,6 +78,7 @@ class PreferencesRepository(private val context: Context) {
                 .coerceIn(1024, 65535),
             localApiServerAllowLan = prefs[Keys.LOCAL_API_SERVER_ALLOW_LAN] ?: false,
             freeDirectEnabled = prefs[Keys.FREE_DIRECT_ENABLED] ?: true,
+            skipDuplicateDownloads = prefs[Keys.SKIP_DUPLICATE_DOWNLOADS] ?: true,
             themeMode = prefs[Keys.THEME_MODE]
                 ?.let { name -> ThemeMode.entries.firstOrNull { it.name == name } }
                 ?: ThemeMode.SYSTEM
@@ -152,6 +154,10 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun saveFreeDirectEnabled(enabled: Boolean) {
         context.clipFetchDataStore.edit { it[Keys.FREE_DIRECT_ENABLED] = enabled }
+    }
+
+    suspend fun saveSkipDuplicateDownloads(enabled: Boolean) {
+        context.clipFetchDataStore.edit { it[Keys.SKIP_DUPLICATE_DOWNLOADS] = enabled }
     }
 
     suspend fun saveThemeMode(mode: ThemeMode) {

@@ -146,6 +146,7 @@ fun ServerScreen(
     onDefaultNumberPlaylistChanged: (Boolean) -> Unit,
     onAutoInspectOnShareChanged: (Boolean) -> Unit,
     onAutoDownloadChanged: (Boolean) -> Unit,
+    onSkipDuplicatesChanged: (Boolean) -> Unit,
     onThemeModeChanged: (ThemeMode) -> Unit,
     onClearHistory: () -> Unit,
     modifier: Modifier = Modifier
@@ -1110,6 +1111,7 @@ fun ServerScreen(
                         PrefsSwitchRow("Number playlist items", preferences.defaultNumberPlaylist, onDefaultNumberPlaylistChanged)
                         PrefsSwitchRow("Auto-inspect shared links", preferences.autoInspectOnShare, onAutoInspectOnShareChanged)
                         PrefsSwitchRow("Auto-download after select", preferences.autoDownloadAfterSelect, onAutoDownloadChanged)
+                        PrefsSwitchRow("Skip duplicate auto-downloads", preferences.skipDuplicateDownloads, onSkipDuplicatesChanged)
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
