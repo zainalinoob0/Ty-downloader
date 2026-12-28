@@ -147,7 +147,7 @@ data class AppPreferences(
     val externalApiEnabled: Boolean = true,
     val externalApiAutoStart: Boolean = true,
     val externalApiKey: String = "",
-    val autoDownloadAfterSelect: Boolean = true,
+    val autoDownloadAfterSelect: Boolean = false,
     val localApiServerEnabled: Boolean = true,
     val localApiServerPort: Int = DEFAULT_LOCAL_API_PORT,
     val localApiServerAllowLan: Boolean = false,

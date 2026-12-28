@@ -223,7 +223,7 @@ class ClipFetchViewModel(
         if (extracted.isBlank()) return
         onUrlChanged(extracted)
         if (preferences.value.autoInspectOnShare) {
-            inspectCurrentUrl()
+            inspectCurrentUrl(allowAutoDownload = true)
         }
     }
 
@@ -321,7 +321,7 @@ class ClipFetchViewModel(
         }
     }
 
-    fun inspectCurrentUrl() {
+    fun inspectCurrentUrl(allowAutoDownload: Boolean = false) {
         val raw = _fetchState.value.urlInput.trim()
         if (raw.isBlank()) {
             _fetchState.update {
@@ -348,7 +348,7 @@ class ClipFetchViewModel(
                         )
                     }
                     val prefs = repository.preferencesFlow.first()
-                    if (prefs.autoDownloadAfterSelect) {
+                    if (allowAutoDownload && prefs.autoDownloadAfterSelect) {
                         if (prefs.skipDuplicateDownloads && isRapidDuplicateOrExisting(media.canonicalUrl, updatedOptions.format)) {
                             _events.emit(UiEvent.ShowMessage("Already downloading or saved — duplicate skipped"))
                             return@fold

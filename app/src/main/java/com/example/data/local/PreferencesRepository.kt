@@ -72,7 +72,7 @@ class PreferencesRepository(private val context: Context) {
             externalApiEnabled = prefs[Keys.EXTERNAL_API_ENABLED] ?: true,
             externalApiAutoStart = prefs[Keys.EXTERNAL_API_AUTO_START] ?: true,
             externalApiKey = prefs[Keys.EXTERNAL_API_KEY].orEmpty(),
-            autoDownloadAfterSelect = prefs[Keys.AUTO_DOWNLOAD_AFTER_SELECT] ?: true,
+            autoDownloadAfterSelect = prefs[Keys.AUTO_DOWNLOAD_AFTER_SELECT] ?: false,
             localApiServerEnabled = prefs[Keys.LOCAL_API_SERVER_ENABLED] ?: true,
             localApiServerPort = (prefs[Keys.LOCAL_API_SERVER_PORT] ?: AppPreferences.DEFAULT_LOCAL_API_PORT)
                 .coerceIn(1024, 65535),

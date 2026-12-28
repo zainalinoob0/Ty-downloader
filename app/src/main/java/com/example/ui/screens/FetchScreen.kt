@@ -591,7 +591,7 @@ private fun LinkInputCard(
                         style = MaterialTheme.typography.labelLarge
                     )
                     Text(
-                        text = if (autoDownloadAfterSelect) "Starts saving immediately on paste or share" else "Preview link first before downloading",
+                        text = if (autoDownloadAfterSelect) "Starts saving on share (never on paste)" else "Preview link first before downloading",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,

@@ -290,7 +290,7 @@ private fun ClipFetchRoot(viewModel: ClipFetchViewModel) {
                             recentItems = items,
                             onUrlChanged = viewModel::onUrlChanged,
                             onClearUrl = viewModel::clearUrlInput,
-                            onInspect = viewModel::inspectCurrentUrl,
+                            onInspect = { viewModel.inspectCurrentUrl(allowAutoDownload = false) },
                             onFormatChanged = viewModel::updateFormat,
                             onQualityChanged = viewModel::updateQuality,
                             onSelectedProviderChanged = viewModel::updateSelectedProvider,
