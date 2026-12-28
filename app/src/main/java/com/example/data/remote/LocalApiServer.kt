@@ -741,7 +741,7 @@ class LocalApiServer(
         _status.update {
             it.copy(
                 requestsServed = count,
-                lastRequestSummary = "$method $path → $statusCode"
+                lastRequestSummary = "$method $path -> $statusCode"
             )
         }
     }

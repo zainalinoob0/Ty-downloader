@@ -116,6 +116,7 @@ fun ServerScreen(
     isCheckingAllProviders: Boolean,
     onLocalApiEnabledChanged: (Boolean) -> Unit,
     onLocalApiAllowLanChanged: (Boolean) -> Unit,
+    onFreeDirectEnabledChanged: (Boolean) -> Unit,
     onRestartLocalApiServer: (String, Boolean) -> Unit,
     onSaveAndTestServer: (String, String) -> Unit,
     onReloadRemoteProviders: () -> Unit,
@@ -514,6 +515,81 @@ fun ServerScreen(
                             onCopy = { onCopyText("${activeRecipeTab.label} API", recipeCode) },
                             copyTag = "copy_api_recipe_button"
                         )
+                    }
+                }
+            }
+
+            // Free Download (No API Key) Card
+            item {
+                Card(
+                    shape = RoundedCornerShape(22.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                Icon(
+                                    imageVector = Icons.Rounded.FileDownload,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.secondary
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("Free Download (No Key)", style = MaterialTheme.typography.titleLarge)
+                            }
+                            Surface(
+                                color = if (preferences.freeDirectEnabled) {
+                                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                },
+                                shape = RoundedCornerShape(999.dp)
+                            ) {
+                                Text(
+                                    text = if (preferences.freeDirectEnabled) "Active" else "Off",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (preferences.freeDirectEnabled) {
+                                        MaterialTheme.colorScheme.secondary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = "Built-in Free Direct pulls single YouTube videos and Shorts directly from your phone with zero API keys (progressive MP4 or M4A audio). If a video needs sign-in or HD muxing, use Free Web (cobalt.tools).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        PrefsSwitchRow(
+                            label = "Enable Free Direct YouTube fallback",
+                            checked = preferences.freeDirectEnabled,
+                            onCheckedChange = onFreeDirectEnabledChanged
+                        )
+
+                        FilledTonalButton(
+                            onClick = { AndroidIntentHelpers.openFreeWebDownloader(context, "") },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("open_cobalt_web_button")
+                        ) {
+                            Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Open Free Web Downloader (cobalt.tools)")
+                        }
                     }
                 }
             }

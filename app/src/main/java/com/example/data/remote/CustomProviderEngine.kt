@@ -1,7 +1,9 @@
 package com.example.data.remote
 
 import com.example.data.local.CustomProviderEntity
+import com.example.data.model.DownloadFormat
 import com.example.data.model.ProviderAuthType
+import com.example.data.model.VideoQuality
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -39,12 +41,29 @@ class CustomProviderEngine(
     private val placeholderRegex = Regex("""\{(\w+)\}""")
 
     private val fallbackFilePaths = listOf(
-        "url",
+        "download_url",
+        "downloadUrl",
+        "file_url",
         "video_url",
-        "data.url",
-        "data.video_url",
+        "videoUrl",
+        "url",
         "link",
-        "download_url"
+        "data.download_url",
+        "data.downloadUrl",
+        "data.video_url",
+        "data.videoUrl",
+        "data.url",
+        "0.downloadUrl",
+        "0.download_url",
+        "0.videoUrl",
+        "0.video_url",
+        "0.fileUrl",
+        "0.audioUrl",
+        "0.kvStoreUrl",
+        "0.url",
+        "items.0.downloadUrl",
+        "items.0.url",
+        "results.0.url"
     )
 
     fun parseMatchPatterns(patternsJson: String): List<String> {
@@ -185,12 +204,16 @@ class CustomProviderEngine(
                                 message = "${entry.name} reachable (${latencyMs}ms · HTTP $code)"
                             )
                         }
-                        else -> ProviderCheckResult(
-                            ok = false,
-                            statusLabel = "HTTP $code",
-                            latencyMs = latencyMs,
-                            message = "${entry.name} returned HTTP $code"
-                        )
+                        else -> {
+                            val cleanErr = extractErrorMessage(rawBody)
+                            val detail = if (cleanErr.isNotBlank()) " · $cleanErr" else ""
+                            ProviderCheckResult(
+                                ok = false,
+                                statusLabel = "HTTP $code",
+                                latencyMs = latencyMs,
+                                message = "${entry.name} returned HTTP $code$detail"
+                            )
+                        }
                     }
                 }
             } catch (ex: Exception) {
@@ -230,25 +253,50 @@ class CustomProviderEngine(
 
     suspend fun callProvider(
         entry: CustomProviderEntity,
-        url: String
+        url: String,
+        format: DownloadFormat = DownloadFormat.MP4,
+        quality: VideoQuality = VideoQuality.BEST
     ): Result<ProviderCallResult> = withContext(Dispatchers.IO) {
         runCatching {
-            val method = entry.method.uppercase().ifBlank { "GET" }
+            val isYouTubeUrl = url.contains("youtube.com", ignoreCase = true) ||
+                url.contains("youtu.be", ignoreCase = true)
+            val useFastSaverSocial = !isYouTubeUrl &&
+                entry.requestUrl.contains("api.fastsaver.io/v1/youtube/download", ignoreCase = true)
+
+            val effectiveMethod = if (useFastSaverSocial) "GET" else entry.method.uppercase().ifBlank { "GET" }
+            val effectiveUrlTemplate = if (useFastSaverSocial) {
+                "https://api.fastsaver.io/v1/fetch"
+            } else {
+                entry.requestUrl.trim()
+            }
+            val effectiveParamsJson = if (useFastSaverSocial) """{"url":"{url}"}""" else entry.paramsJson
+            val effectiveBodyJson = if (useFastSaverSocial) "{}" else entry.bodyJson
+
             val key = entry.apiKey
+            val qualityLabel = if (quality == VideoQuality.BEST) "720p" else quality.label
+            val fastSaverFormat = when {
+                format == DownloadFormat.MP3 -> "mp3"
+                quality == VideoQuality.BEST -> "720p"
+                else -> quality.label
+            }
             val ctx = mapOf(
                 "url" to url,
                 "url_encoded" to URLEncoder.encode(url, StandardCharsets.UTF_8.name()),
-                "key" to key
+                "key" to key,
+                "format" to format.extension,
+                "quality" to quality.keycutValue,
+                "quality_label" to qualityLabel,
+                "fastsaver_format" to fastSaverFormat
             )
 
-            val renderedUrl = renderTemplate(entry.requestUrl.trim(), ctx)
+            val renderedUrl = renderTemplate(effectiveUrlTemplate, ctx)
             val baseHttpUrl = renderedUrl.toHttpUrlOrNull()
                 ?: throw IOException("${entry.name}: invalid request URL")
 
-            val params = parseStringMap(entry.paramsJson).toMutableMap()
+            val params = parseStringMap(effectiveParamsJson).toMutableMap()
             val headers = parseStringMap(entry.headersJson).toMutableMap()
             val bodyObj = runCatching {
-                JSONObject(entry.bodyJson.ifBlank { "{}" })
+                JSONObject(effectiveBodyJson.ifBlank { "{}" })
             }.getOrElse { JSONObject() }
 
             val authType = ProviderAuthType.fromApi(entry.authType)
@@ -272,25 +320,27 @@ class CustomProviderEngine(
                 reqBuilder.header(k, renderTemplate(v, ctx))
             }
             if (!headers.keys.any { it.equals("User-Agent", ignoreCase = true) }) {
-                reqBuilder.header("User-Agent", "KeyCut/1.0")
+                reqBuilder.header("User-Agent", "ClipFetch/1.0")
             }
 
-            when (method) {
+            when (effectiveMethod) {
                 "GET" -> reqBuilder.get()
                 "POST" -> {
                     val renderedBody = renderJsonObject(bodyObj, ctx)
                     reqBuilder.post(renderedBody.toString().toRequestBody(jsonMediaType))
                 }
-                else -> throw IOException("${entry.name}: unsupported method $method")
+                else -> throw IOException("Unsupported method $effectiveMethod")
             }
 
             okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
                 val rawBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    throw IOException("${entry.name} HTTP ${response.code}: ${rawBody.take(180)}")
+                    val detail = extractErrorMessage(rawBody)
+                    val suffix = if (detail.isNotBlank()) " - $detail" else ""
+                    throw IOException("HTTP ${response.code}$suffix")
                 }
                 val json = runCatching { parseAnyJson(rawBody) }.getOrNull()
-                    ?: throw IOException("${entry.name} returned non-JSON: ${rawBody.take(160)}")
+                    ?: throw IOException("Returned non-JSON: ${cleanWhitespace(rawBody).take(140)}")
 
                 var fileUrl = entry.extractFileUrl
                     .takeIf { it.isNotBlank() }
@@ -458,21 +508,59 @@ class CustomProviderEngine(
         }.getOrDefault(emptyMap())
     }
 
-    private fun renderJsonObject(obj: JSONObject, ctx: Map<String, String>): JSONObject {
+    internal fun extractErrorMessage(rawBody: String): String {
+        val trimmed = rawBody.trim()
+        if (trimmed.isBlank()) return ""
+        val parsed = runCatching { parseAnyJson(trimmed) }.getOrNull()
+        if (parsed != null) {
+            val candidatePaths = listOf(
+                "error.message",
+                "error.error",
+                "detail.message",
+                "detail",
+                "message",
+                "error",
+                "msg",
+                "0.error",
+                "0.message"
+            )
+            for (path in candidatePaths) {
+                val found = dig(parsed, path)
+                if (found is String && found.isNotBlank()) {
+                    return cleanWhitespace(found).take(160)
+                }
+            }
+        }
+        return cleanWhitespace(trimmed).take(140)
+    }
+
+    internal fun renderJsonObject(obj: JSONObject, ctx: Map<String, String>): JSONObject {
         val out = JSONObject()
         obj.keys().forEach { key ->
-            val value = obj.opt(key)
-            out.put(
-                key,
-                when (value) {
-                    is String -> renderTemplate(value, ctx)
-                    is JSONObject -> renderJsonObject(value, ctx)
-                    else -> value
-                }
-            )
+            out.put(key, renderJsonValue(obj.opt(key), ctx))
         }
         return out
     }
+
+    private fun renderJsonArray(arr: JSONArray, ctx: Map<String, String>): JSONArray {
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            out.put(renderJsonValue(arr.opt(i), ctx))
+        }
+        return out
+    }
+
+    private fun renderJsonValue(value: Any?, ctx: Map<String, String>): Any? {
+        return when (value) {
+            is String -> renderTemplate(value, ctx)
+            is JSONObject -> renderJsonObject(value, ctx)
+            is JSONArray -> renderJsonArray(value, ctx)
+            else -> value
+        }
+    }
+
+    private fun cleanWhitespace(text: String): String =
+        text.replace(Regex("""\s+"""), " ").trim()
 
     private fun parseAnyJson(raw: String): Any {
         val trimmed = raw.trim()

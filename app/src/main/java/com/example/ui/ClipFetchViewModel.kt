@@ -20,6 +20,7 @@ import com.example.data.model.ServerHealth
 import com.example.data.model.ServerHealthState
 import com.example.data.model.ThemeMode
 import com.example.data.model.VideoQuality
+import com.example.data.remote.FreeYouTubeExtractor
 import com.example.data.remote.LocalApiServer
 import com.example.domain.UrlParserAndCommandBuilder
 import kotlinx.coroutines.Dispatchers
@@ -268,7 +269,8 @@ class ClipFetchViewModel(
                     }
                     if (prefs.externalApiAutoStart) {
                         val opts = _fetchState.value.options
-                        val hasUpstream = repository.hasEnabledLocalProvider() || prefs.companionServerUrl.isNotBlank()
+                        val canFreeDirect = prefs.freeDirectEnabled && repository.supportsFreeDirect(media.canonicalUrl)
+                        val hasUpstream = repository.hasEnabledLocalProvider() || prefs.companionServerUrl.isNotBlank() || canFreeDirect
                         when {
                             media.linkType.isDirectMedia -> {
                                 repository.startDirectDownload(media, opts)
@@ -324,7 +326,8 @@ class ClipFetchViewModel(
                     }
                     val prefs = repository.preferencesFlow.first()
                     if (prefs.autoDownloadAfterSelect) {
-                        val hasUpstream = repository.hasEnabledLocalProvider() || prefs.companionServerUrl.isNotBlank()
+                        val canFreeDirect = prefs.freeDirectEnabled && repository.supportsFreeDirect(media.canonicalUrl)
+                        val hasUpstream = repository.hasEnabledLocalProvider() || prefs.companionServerUrl.isNotBlank() || canFreeDirect
                         when {
                             media.linkType.isDirectMedia -> {
                                 repository.startDirectDownload(media, updatedOptions)
@@ -409,9 +412,10 @@ class ClipFetchViewModel(
         val prefs = preferences.value
         val hasLocal = customProviders.value.any { it.enabled && repository.isProviderConfigured(it) }
         val hasDirect = urls.any { UrlParserAndCommandBuilder.parseLink(it)?.linkType?.isDirectMedia == true }
-        if (!hasLocal && !hasDirect && prefs.companionServerUrl.isBlank()) {
+        val hasFreeYouTube = prefs.freeDirectEnabled && urls.any { repository.supportsFreeDirect(it) }
+        if (!hasLocal && !hasDirect && !hasFreeYouTube && prefs.companionServerUrl.isBlank()) {
             viewModelScope.launch {
-                _events.emit(UiEvent.ShowMessage("Add an API key in Server → Auto-Rotation Pool or connect KeyCut first."))
+                _events.emit(UiEvent.ShowMessage("Add an API key in Server -> Auto-Rotation Pool or enable Free Direct first."))
             }
             return
         }
@@ -468,15 +472,21 @@ class ClipFetchViewModel(
         }
     }
 
-    fun startKeyCutDownload() {
+    fun startKeyCutDownload(forceFreeDirect: Boolean = false) {
         val media = (_fetchState.value.inspectState as? InspectUiState.Success)?.media ?: return
         val prefs = preferences.value
-        val options = _fetchState.value.options
-        val canRouteLocally = repository.getMatchingLocalProviders(media.canonicalUrl, customProviders.value).isNotEmpty() ||
+        val options = if (forceFreeDirect) {
+            _fetchState.value.options.copy(selectedProvider = FreeYouTubeExtractor.PROVIDER_NAME)
+        } else {
+            _fetchState.value.options
+        }
+        val canFreeDirect = (forceFreeDirect || prefs.freeDirectEnabled) && repository.supportsFreeDirect(media.canonicalUrl)
+        val canRouteLocally = canFreeDirect ||
+            repository.getMatchingLocalProviders(media.canonicalUrl, customProviders.value).isNotEmpty() ||
             (!options.selectedProvider.isNullOrBlank() && customProviders.value.any { it.name == options.selectedProvider && it.enabled })
         if (!canRouteLocally && prefs.companionServerUrl.isBlank()) {
             viewModelScope.launch {
-                _events.emit(UiEvent.ShowMessage("Add a custom provider or configure your KeyCut server URL in the Server tab."))
+                _events.emit(UiEvent.ShowMessage("Add a custom provider, enable Free Direct, or configure KeyCut in the Server tab."))
             }
             return
         }
@@ -564,9 +574,10 @@ class ClipFetchViewModel(
         val prefs = preferences.value
         val linkType = LinkType.entries.firstOrNull { it.name == item.linkType } ?: LinkType.UNKNOWN
         val hasLocal = repository.getMatchingLocalProviders(item.canonicalUrl, customProviders.value).isNotEmpty()
-        if (!linkType.isDirectMedia && !hasLocal && prefs.companionServerUrl.isBlank()) {
+        val hasFreeDirect = prefs.freeDirectEnabled && repository.supportsFreeDirect(item.canonicalUrl)
+        if (!linkType.isDirectMedia && !hasLocal && !hasFreeDirect && prefs.companionServerUrl.isBlank()) {
             viewModelScope.launch {
-                _events.emit(UiEvent.ShowMessage("Add a local provider or configure your KeyCut server URL first."))
+                _events.emit(UiEvent.ShowMessage("Add a local provider, enable Free Direct, or configure KeyCut first."))
             }
             return
         }
@@ -576,18 +587,32 @@ class ClipFetchViewModel(
         }
     }
 
+    fun retryItemFreeDirect(item: DownloadItemEntity) {
+        if (!repository.supportsFreeDirect(item.canonicalUrl)) {
+            viewModelScope.launch {
+                _events.emit(UiEvent.ShowMessage("Free Direct supports YouTube videos and Shorts. Opening Free Web instead."))
+            }
+            return
+        }
+        viewModelScope.launch {
+            repository.retryItemWithFreeDirect(item)
+            _events.emit(UiEvent.ShowMessage("Trying Free Direct (No Key) for ${item.title}"))
+        }
+    }
+
     fun sendQueuedItemToKeyCut(item: DownloadItemEntity) {
         val prefs = preferences.value
         val hasLocal = repository.getMatchingLocalProviders(item.canonicalUrl, customProviders.value).isNotEmpty()
-        if (!hasLocal && prefs.companionServerUrl.isBlank()) {
+        val hasFreeDirect = prefs.freeDirectEnabled && repository.supportsFreeDirect(item.canonicalUrl)
+        if (!hasLocal && !hasFreeDirect && prefs.companionServerUrl.isBlank()) {
             viewModelScope.launch {
-                _events.emit(UiEvent.ShowMessage("Add a local provider or configure your KeyCut server URL first."))
+                _events.emit(UiEvent.ShowMessage("Add a local provider, enable Free Direct, or configure KeyCut first."))
             }
             return
         }
         viewModelScope.launch {
             repository.sendExistingToKeyCut(item, prefs.companionServerUrl, prefs.apiToken)
-            _events.emit(UiEvent.ShowMessage("Queued via KeyCut"))
+            _events.emit(UiEvent.ShowMessage("Queued download"))
         }
     }
 
@@ -902,6 +927,18 @@ class ClipFetchViewModel(
                     localApiServer.start(prefs.localApiServerPort, allowLan)
                 }
             }
+        }
+    }
+
+    fun saveFreeDirectEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.saveFreeDirectEnabled(enabled)
+            _events.emit(
+                UiEvent.ShowMessage(
+                    if (enabled) "Free Direct YouTube fallback enabled (no API key needed)"
+                    else "Free Direct YouTube fallback disabled"
+                )
+            )
         }
     }
 

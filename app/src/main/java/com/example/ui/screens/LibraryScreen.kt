@@ -98,6 +98,7 @@ fun LibraryScreen(
     onSelectDetail: (Long?) -> Unit,
     onCancel: (Long) -> Unit,
     onRetry: (DownloadItemEntity) -> Unit,
+    onRetryFreeDirect: (DownloadItemEntity) -> Unit,
     onSendToServer: (DownloadItemEntity) -> Unit,
     onCopyCommand: (String) -> Unit,
     onDelete: (Long) -> Unit,
@@ -144,6 +145,7 @@ fun LibraryScreen(
                     onItemClick = { onSelectDetail(it.id) },
                     onCancel = onCancel,
                     onRetry = onRetry,
+                    onRetryFreeDirect = onRetryFreeDirect,
                     onCopyCommand = onCopyCommand,
                     onDelete = onDelete,
                     onGoToFetch = onGoToFetch,
@@ -165,6 +167,10 @@ fun LibraryScreen(
                             serverHealth = serverHealth,
                             onCancel = { onCancel(selectedItem.id) },
                             onRetry = { onRetry(selectedItem) },
+                            onRetryFreeDirect = { onRetryFreeDirect(selectedItem) },
+                            onOpenFreeWeb = {
+                                AndroidIntentHelpers.openFreeWebDownloader(context, selectedItem.canonicalUrl)
+                            },
                             onSendToServer = { onSendToServer(selectedItem) },
                             onCopyCommand = onCopyCommand,
                             onOpenLocal = {
@@ -211,6 +217,7 @@ fun LibraryScreen(
                 onItemClick = { onSelectDetail(it.id) },
                 onCancel = onCancel,
                 onRetry = onRetry,
+                onRetryFreeDirect = onRetryFreeDirect,
                 onCopyCommand = onCopyCommand,
                 onDelete = onDelete,
                 onGoToFetch = onGoToFetch,
@@ -227,6 +234,10 @@ fun LibraryScreen(
                         serverHealth = serverHealth,
                         onCancel = { onCancel(selectedItem.id) },
                         onRetry = { onRetry(selectedItem) },
+                        onRetryFreeDirect = { onRetryFreeDirect(selectedItem) },
+                        onOpenFreeWeb = {
+                            AndroidIntentHelpers.openFreeWebDownloader(context, selectedItem.canonicalUrl)
+                        },
                         onSendToServer = { onSendToServer(selectedItem) },
                         onCopyCommand = onCopyCommand,
                         onOpenLocal = {
@@ -265,6 +276,7 @@ private fun LibraryListPane(
     onItemClick: (DownloadItemEntity) -> Unit,
     onCancel: (Long) -> Unit,
     onRetry: (DownloadItemEntity) -> Unit,
+    onRetryFreeDirect: (DownloadItemEntity) -> Unit,
     onCopyCommand: (String) -> Unit,
     onDelete: (Long) -> Unit,
     onGoToFetch: () -> Unit,
@@ -350,6 +362,7 @@ private fun LibraryListPane(
                         onClick = { onItemClick(item) },
                         onCancel = { onCancel(item.id) },
                         onRetry = { onRetry(item) },
+                        onRetryFreeDirect = { onRetryFreeDirect(item) },
                         onCopyCommand = {
                             if (item.generatedCommand.isNotBlank()) onCopyCommand(item.generatedCommand)
                         },
@@ -368,6 +381,7 @@ private fun LibraryItemCard(
     onClick: () -> Unit,
     onCancel: () -> Unit,
     onRetry: () -> Unit,
+    onRetryFreeDirect: () -> Unit,
     onCopyCommand: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -504,7 +518,7 @@ private fun LibraryItemCard(
                     text = item.errorMessage,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
-                    maxLines = 2,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -540,6 +554,28 @@ private fun LibraryItemCard(
                         }
                     }
                     DownloadStatus.FAILED, DownloadStatus.CANCELLED -> {
+                        val isYouTubeSingle = item.linkTypeEnum() == com.example.data.model.LinkType.YOUTUBE_VIDEO ||
+                            item.linkTypeEnum() == com.example.data.model.LinkType.YOUTUBE_SHORT
+                        if (isYouTubeSingle) {
+                            FilledTonalButton(
+                                onClick = onRetryFreeDirect,
+                                modifier = Modifier
+                                    .padding(end = 6.dp)
+                                    .height(48.dp)
+                                    .testTag("free_direct_item_${item.id}")
+                            ) {
+                                Text("Free Direct", maxLines = 1)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { AndroidIntentHelpers.openFreeWebDownloader(context, item.canonicalUrl) },
+                            modifier = Modifier
+                                .padding(end = 4.dp)
+                                .height(48.dp)
+                                .testTag("free_web_item_${item.id}")
+                        ) {
+                            Text("Free Web", maxLines = 1)
+                        }
                         IconButton(
                             onClick = onRetry,
                             modifier = Modifier.testTag("retry_item_${item.id}")
@@ -577,6 +613,8 @@ private fun ItemDetailContent(
     serverHealth: ServerHealth,
     onCancel: () -> Unit,
     onRetry: () -> Unit,
+    onRetryFreeDirect: () -> Unit,
+    onOpenFreeWeb: () -> Unit,
     onSendToServer: () -> Unit,
     onCopyCommand: (String) -> Unit,
     onOpenLocal: () -> Unit,
@@ -702,7 +740,34 @@ private fun ItemDetailContent(
                 }
             }
         } else if (status == DownloadStatus.FAILED || status == DownloadStatus.CANCELLED) {
-            Button(
+            val isYouTubeSingle = item.linkTypeEnum() == com.example.data.model.LinkType.YOUTUBE_VIDEO ||
+                item.linkTypeEnum() == com.example.data.model.LinkType.YOUTUBE_SHORT
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (isYouTubeSingle) {
+                    Button(
+                        onClick = onRetryFreeDirect,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("detail_free_direct_button")
+                    ) {
+                        Text("Try Free Direct", maxLines = 1)
+                    }
+                }
+                FilledTonalButton(
+                    onClick = onOpenFreeWeb,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("detail_free_web_button")
+                ) {
+                    Text("Free Web", maxLines = 1)
+                }
+            }
+            OutlinedButton(
                 onClick = onRetry,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -710,7 +775,7 @@ private fun ItemDetailContent(
             ) {
                 Icon(Icons.Rounded.Refresh, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
-                Text("Retry Download")
+                Text("Retry via API Pool")
             }
         }
 

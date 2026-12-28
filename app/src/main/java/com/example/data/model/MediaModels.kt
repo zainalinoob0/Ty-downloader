@@ -126,6 +126,7 @@ data class AppPreferences(
     val localApiServerEnabled: Boolean = true,
     val localApiServerPort: Int = DEFAULT_LOCAL_API_PORT,
     val localApiServerAllowLan: Boolean = false,
+    val freeDirectEnabled: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM
 ) {
     companion object {

@@ -19,6 +19,7 @@ import com.example.data.model.VideoQuality
 import com.example.data.remote.CompanionServerClient
 import com.example.data.remote.CustomProviderEngine
 import com.example.data.remote.DefaultProvidersCatalog
+import com.example.data.remote.FreeYouTubeExtractor
 import com.example.data.remote.MediaInspector
 import com.example.data.remote.ProviderCheckResult
 import com.example.domain.UrlParserAndCommandBuilder
@@ -41,6 +42,7 @@ class DownloadRepository(
     private val mediaInspector: MediaInspector,
     private val companionClient: CompanionServerClient,
     private val customProviderEngine: CustomProviderEngine,
+    private val freeYouTubeExtractor: FreeYouTubeExtractor,
     private val downloadEngine: DownloadEngine,
     private val folderScanner: DownloadedFolderScanner
 ) {
@@ -80,7 +82,26 @@ class DownloadRepository(
 
     suspend fun ensureDefaultProvidersSeeded() {
         providerDao.insertIgnoreAll(DefaultProvidersCatalog.defaultProviders())
+        repairBuiltInProviderDefinitions()
     }
+
+    /**
+     * Repairs outdated built-in endpoints (e.g., Apify /runs -> /run-sync-get-dataset-items,
+     * FastSaver /v1/fetch -> /v1/youtube/download) without clearing the user's saved API keys.
+     */
+    suspend fun repairBuiltInProviderDefinitions(): Int {
+        var repaired = 0
+        providerDao.getAll().forEach { existing ->
+            val updated = DefaultProvidersCatalog.repairedDefinitionFor(existing)
+            if (updated != null) {
+                providerDao.update(updated)
+                repaired++
+            }
+        }
+        return repaired
+    }
+
+    fun supportsFreeDirect(url: String): Boolean = freeYouTubeExtractor.supportsUrl(url)
 
     suspend fun restoreDefaultProviders(): Int {
         val existingNames = providerDao.getAll().map { it.name }.toSet()
@@ -445,6 +466,34 @@ class DownloadRepository(
         }
     }
 
+    suspend fun retryItemWithFreeDirect(item: DownloadItemEntity) {
+        val options = DownloadOptions(
+            format = DownloadFormat.entries.firstOrNull { it.name == item.format } ?: DownloadFormat.MP4,
+            quality = VideoQuality.entries.firstOrNull { it.name == item.quality } ?: VideoQuality.BEST,
+            includeSubtitles = item.includeSubtitles,
+            embedThumbnail = item.embedThumbnail,
+            numberPlaylist = item.numberPlaylist,
+            selectedProvider = FreeYouTubeExtractor.PROVIDER_NAME
+        )
+        dao.updateProgress(
+            id = item.id,
+            status = DownloadStatus.PROCESSING.name,
+            progress = 0,
+            downloadedBytes = 0L,
+            totalBytes = -1L,
+            speedBytesPerSec = 0L,
+            errorMessage = null
+        )
+        launchRoutedTransfer(
+            itemId = item.id,
+            targetUrl = item.canonicalUrl,
+            fallbackName = item.title,
+            options = options,
+            serverUrl = "",
+            apiToken = ""
+        )
+    }
+
     fun cancelItem(itemId: Long) {
         downloadEngine.cancelActiveCall(itemId)
         runningJobs.remove(itemId)?.cancel()
@@ -539,9 +588,19 @@ class DownloadRepository(
             try {
                 val prefs = preferencesRepository.preferencesFlow.first()
                 val autoRotate = prefs.autoRotateOnFail
+                val freeDirectEnabled = prefs.freeDirectEnabled
                 val cooldownMs = prefs.rotationCooldownSeconds.coerceAtLeast(10) * 1000L
                 val localEnabled = providerDao.getEnabledProviders()
                 val explicit = options.selectedProvider?.takeIf { it.isNotBlank() }
+                val explicitFreeDirect = explicit == FreeYouTubeExtractor.PROVIDER_NAME
+
+                // Explicit Free Direct selection bypasses paid APIs
+                if (explicitFreeDirect) {
+                    val freeErr = tryFreeDirectYouTube(itemId, targetUrl, fallbackName, options, steps)
+                    if (freeErr == null) return@launch
+                    dao.updateStatus(itemId, DownloadStatus.FAILED.name, freeErr)
+                    return@launch
+                }
 
                 // Build ordered rotation queue of local custom providers
                 val rotatedCandidates = buildList {
@@ -565,7 +624,7 @@ class DownloadRepository(
                 // If explicit remote provider requested and autoRotate is OFF, hit server directly
                 if (explicit != null && rotatedCandidates.isEmpty() && serverUrl.isNotBlank()) {
                     steps.add("$explicit (server)")
-                    dao.updateRotationLog(itemId, steps.joinToString(" → "))
+                    dao.updateRotationLog(itemId, steps.joinToString(ROUTE_SEP))
                     runKeyCutServerFlow(itemId, targetUrl, fallbackName, options, serverUrl, apiToken, explicit, steps)
                     return@launch
                 }
@@ -574,9 +633,14 @@ class DownloadRepository(
                 for (entry in rotatedCandidates) {
                     dao.updateProviderUsed(itemId, entry.name)
                     steps.add("Try ${entry.name}")
-                    dao.updateRotationLog(itemId, steps.joinToString(" → "))
+                    dao.updateRotationLog(itemId, steps.joinToString(ROUTE_SEP))
 
-                    val callResult = customProviderEngine.callProvider(entry, targetUrl)
+                    val callResult = customProviderEngine.callProvider(
+                        entry = entry,
+                        url = targetUrl,
+                        format = options.format,
+                        quality = options.quality
+                    )
                     val resolved = callResult.getOrNull()
                     if (resolved != null) {
                         val streamUrl = if (options.format == DownloadFormat.MP3 && !resolved.audioUrl.isNullOrBlank()) {
@@ -589,24 +653,24 @@ class DownloadRepository(
                         val dlRes = downloadEngine.downloadToDevice(itemId, streamUrl, resolved.title, ext)
                         if (dlRes.isSuccess) {
                             providerDao.recordSuccess(entry.id)
-                            steps[steps.lastIndex] = "${entry.name} ✓"
-                            dao.updateRotationLog(itemId, steps.joinToString(" → "))
+                            steps[steps.lastIndex] = "${entry.name} $ROUTE_OK"
+                            dao.updateRotationLog(itemId, steps.joinToString(ROUTE_SEP))
                             finishDownloadResult(itemId, dlRes, resolved.provider, resolved.title)
                             return@launch
                         } else {
                             val errMsg = dlRes.exceptionOrNull()?.message ?: "Stream error"
-                            lastError = "${entry.name}: $errMsg"
+                            lastError = formatProviderError(entry.name, errMsg)
                             providerDao.recordFailure(entry.id, errMsg, System.currentTimeMillis() + cooldownMs)
-                            steps[steps.lastIndex] = "${entry.name} ✗ (stream)"
-                            dao.updateRotationLog(itemId, steps.joinToString(" → "))
+                            steps[steps.lastIndex] = "${entry.name} $ROUTE_FAIL (stream)"
+                            dao.updateRotationLog(itemId, steps.joinToString(ROUTE_SEP))
                             if (!autoRotate) break
                         }
                     } else {
                         val errMsg = callResult.exceptionOrNull()?.message ?: "API error"
-                        lastError = "${entry.name}: $errMsg"
+                        lastError = formatProviderError(entry.name, errMsg)
                         providerDao.recordFailure(entry.id, errMsg, System.currentTimeMillis() + cooldownMs)
-                        steps[steps.lastIndex] = "${entry.name} ✗"
-                        dao.updateRotationLog(itemId, steps.joinToString(" → "))
+                        steps[steps.lastIndex] = "${entry.name} $ROUTE_FAIL"
+                        dao.updateRotationLog(itemId, steps.joinToString(ROUTE_SEP))
                         if (!autoRotate) break
                     }
                 }
@@ -615,13 +679,21 @@ class DownloadRepository(
                 if (serverUrl.isNotBlank() && (autoRotate || rotatedCandidates.isEmpty())) {
                     val serverProvider = if (!autoRotate && explicit != null) explicit else null
                     steps.add("Fallback KeyCut")
-                    dao.updateRotationLog(itemId, steps.joinToString(" → "))
+                    dao.updateRotationLog(itemId, steps.joinToString(ROUTE_SEP))
                     runKeyCutServerFlow(itemId, targetUrl, fallbackName, options, serverUrl, apiToken, serverProvider, steps)
-                } else {
-                    val msg = lastError
-                        ?: "All configured APIs failed and no KeyCut server is set up."
-                    dao.updateStatus(itemId, DownloadStatus.FAILED.name, msg)
+                    return@launch
                 }
+
+                // Built-in zero-API-key fallback for YouTube videos/Shorts
+                if (freeDirectEnabled && freeYouTubeExtractor.supportsUrl(targetUrl)) {
+                    val freeErr = tryFreeDirectYouTube(itemId, targetUrl, fallbackName, options, steps)
+                    if (freeErr == null) return@launch
+                    lastError = listOfNotNull(lastError, freeErr).joinToString(" | ")
+                }
+
+                val msg = lastError
+                    ?: "All configured APIs failed. Enable Free Direct or try Free Web downloader."
+                dao.updateStatus(itemId, DownloadStatus.FAILED.name, msg)
             } catch (_: CancellationException) {
                 dao.updateStatus(itemId, DownloadStatus.CANCELLED.name, "Cancelled by user")
             } finally {
@@ -629,6 +701,61 @@ class DownloadRepository(
             }
         }
         runningJobs[itemId] = job
+    }
+
+    private suspend fun tryFreeDirectYouTube(
+        itemId: Long,
+        targetUrl: String,
+        fallbackName: String,
+        options: DownloadOptions,
+        steps: MutableList<String>
+    ): String? {
+        dao.updateProviderUsed(itemId, FreeYouTubeExtractor.PROVIDER_NAME)
+        steps.add("Try ${FreeYouTubeExtractor.PROVIDER_NAME}")
+        dao.updateRotationLog(itemId, steps.joinToString(ROUTE_SEP))
+
+        val extractRes = freeYouTubeExtractor.extractStream(
+            url = targetUrl,
+            format = options.format,
+            quality = options.quality
+        )
+        val stream = extractRes.getOrElse { ex ->
+            if (ex is CancellationException) throw ex
+            val errMsg = ex.message ?: "Extraction failed"
+            steps[steps.lastIndex] = "${FreeYouTubeExtractor.PROVIDER_NAME} $ROUTE_FAIL"
+            dao.updateRotationLog(itemId, steps.joinToString(ROUTE_SEP))
+            return formatProviderError(FreeYouTubeExtractor.PROVIDER_NAME, errMsg)
+        }
+
+        dao.updateProgress(itemId, DownloadStatus.DOWNLOADING.name, 0, 0L, stream.contentLengthBytes, 0L)
+        val dlRes = downloadEngine.downloadToDevice(
+            itemId = itemId,
+            url = stream.streamUrl,
+            preferredBaseName = stream.title.ifBlank { fallbackName },
+            extension = stream.ext
+        )
+        return if (dlRes.isSuccess) {
+            steps[steps.lastIndex] = "${FreeYouTubeExtractor.PROVIDER_NAME} $ROUTE_OK (${stream.qualityLabel})"
+            dao.updateRotationLog(itemId, steps.joinToString(ROUTE_SEP))
+            finishDownloadResult(itemId, dlRes, "${FreeYouTubeExtractor.PROVIDER_NAME} (${stream.qualityLabel})", stream.title)
+            null
+        } else {
+            val ex = dlRes.exceptionOrNull()
+            if (ex is CancellationException) throw ex
+            val errMsg = ex?.message ?: "Stream download failed"
+            steps[steps.lastIndex] = "${FreeYouTubeExtractor.PROVIDER_NAME} $ROUTE_FAIL (stream)"
+            dao.updateRotationLog(itemId, steps.joinToString(ROUTE_SEP))
+            formatProviderError(FreeYouTubeExtractor.PROVIDER_NAME, errMsg)
+        }
+    }
+
+    internal fun formatProviderError(providerName: String, rawMessage: String): String {
+        val cleaned = rawMessage.trim()
+        return if (cleaned.startsWith(providerName, ignoreCase = true)) {
+            cleaned
+        } else {
+            "$providerName: $cleaned"
+        }
     }
 
     private suspend fun runKeyCutServerFlow(
@@ -650,8 +777,8 @@ class DownloadRepository(
             explicitProvider = explicitProvider
         )
         val created = submitRes.getOrElse { ex ->
-            steps.add("KeyCut ✗")
-            dao.updateRotationLog(itemId, steps.joinToString(" → "))
+            steps.add("KeyCut $ROUTE_FAIL")
+            dao.updateRotationLog(itemId, steps.joinToString(ROUTE_SEP))
             dao.updateStatus(itemId, DownloadStatus.FAILED.name, ex.message ?: "KeyCut submit failed")
             return
         }
@@ -682,8 +809,8 @@ class DownloadRepository(
                     ready = true
                 }
                 "error", "failed" -> {
-                    steps.add("KeyCut ✗")
-                    dao.updateRotationLog(itemId, steps.joinToString(" → "))
+                    steps.add("KeyCut $ROUTE_FAIL")
+                    dao.updateRotationLog(itemId, steps.joinToString(ROUTE_SEP))
                     dao.updateStatus(
                         itemId,
                         DownloadStatus.FAILED.name,
@@ -719,8 +846,8 @@ class DownloadRepository(
             apiToken = apiToken
         )
         if (dlResult.isSuccess) {
-            steps.add("${readyProvider ?: "yt-dlp"} ✓")
-            dao.updateRotationLog(itemId, steps.joinToString(" → "))
+            steps.add("${readyProvider ?: "yt-dlp"} $ROUTE_OK")
+            dao.updateRotationLog(itemId, steps.joinToString(ROUTE_SEP))
         }
         finishDownloadResult(itemId, dlResult, readyProvider, readyTitle)
     }
@@ -753,5 +880,12 @@ class DownloadRepository(
                 }
             }
         )
+    }
+
+    companion object {
+        // ASCII / bundled-font-safe symbols (bundled TTFs lack →, ✓, ✗)
+        const val ROUTE_SEP = " -> "
+        const val ROUTE_OK = "OK"
+        const val ROUTE_FAIL = "×"
     }
 }

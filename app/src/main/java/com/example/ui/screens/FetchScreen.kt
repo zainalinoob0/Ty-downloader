@@ -131,6 +131,7 @@ fun FetchScreen(
     onNumberPlaylistChanged: (Boolean) -> Unit,
     onStartDirectDownload: () -> Unit,
     onStartKeyCutDownload: () -> Unit,
+    onStartFreeDirectDownload: () -> Unit,
     onSaveAndCopyCommand: () -> Unit,
     onCopyCommand: (String) -> Unit,
     onBulkModeChanged: (Boolean) -> Unit,
@@ -140,6 +141,7 @@ fun FetchScreen(
     onStartBulkDownload: () -> Unit,
     onSaveBulkCli: () -> Unit,
     autoDownloadAfterSelect: Boolean,
+    freeDirectEnabled: Boolean,
     onAutoDownloadChanged: (Boolean) -> Unit,
     onCancelItem: (Long) -> Unit,
     onCancelAll: () -> Unit,
@@ -185,6 +187,7 @@ fun FetchScreen(
                     serverHealth = serverHealth,
                     configuredProviderCount = configuredLocalCount,
                     totalProviderCount = localProviders.size,
+                    freeDirectEnabled = freeDirectEnabled,
                     onServerChipClick = onOpenServerTab
                 )
             }
@@ -284,6 +287,7 @@ fun FetchScreen(
                             serverHealth = serverHealth,
                             availableProviders = availableProviders,
                             hasLocalProvider = hasConfiguredLocalProvider,
+                            freeDirectEnabled = freeDirectEnabled,
                             isSubmitting = fetchState.isSubmittingAction,
                             onFormatChanged = onFormatChanged,
                             onQualityChanged = onQualityChanged,
@@ -294,8 +298,12 @@ fun FetchScreen(
                             onMaxItemsChanged = onMaxItemsChanged,
                             onStartDirectDownload = onStartDirectDownload,
                             onStartKeyCutDownload = onStartKeyCutDownload,
+                            onStartFreeDirectDownload = onStartFreeDirectDownload,
                             onSaveAndCopyCommand = onSaveAndCopyCommand,
                             onCopyCommand = onCopyCommand,
+                            onOpenFreeWeb = {
+                                AndroidIntentHelpers.openFreeWebDownloader(context, media.canonicalUrl)
+                            },
                             onShareLink = {
                                 AndroidIntentHelpers.shareText(
                                     context = context,
@@ -383,6 +391,7 @@ private fun HeroStudioCard(
     serverHealth: ServerHealth,
     configuredProviderCount: Int,
     totalProviderCount: Int,
+    freeDirectEnabled: Boolean,
     onServerChipClick: () -> Unit
 ) {
     Card(
@@ -451,7 +460,8 @@ private fun HeroStudioCard(
                             } else {
                                 append("Local API off")
                             }
-                            append(" · $configuredProviderCount/$totalProviderCount APIs ready")
+                            append(" · $configuredProviderCount/$totalProviderCount APIs")
+                            if (freeDirectEnabled) append(" · Free Direct On")
                             serverHealth.providerCount?.let { append(" · $it remote") }
                         },
                         style = MaterialTheme.typography.labelSmall,
@@ -860,6 +870,7 @@ private fun InspectedMediaCard(
     serverHealth: ServerHealth,
     availableProviders: List<String>,
     hasLocalProvider: Boolean,
+    freeDirectEnabled: Boolean,
     isSubmitting: Boolean,
     onFormatChanged: (DownloadFormat) -> Unit,
     onQualityChanged: (VideoQuality) -> Unit,
@@ -870,8 +881,10 @@ private fun InspectedMediaCard(
     onMaxItemsChanged: (Int?) -> Unit,
     onStartDirectDownload: () -> Unit,
     onStartKeyCutDownload: () -> Unit,
+    onStartFreeDirectDownload: () -> Unit,
     onSaveAndCopyCommand: () -> Unit,
     onCopyCommand: (String) -> Unit,
+    onOpenFreeWeb: () -> Unit,
     onShareLink: () -> Unit,
     onOpenServerSetup: () -> Unit
 ) {
@@ -879,7 +892,10 @@ private fun InspectedMediaCard(
     val keycutCommand = remember(media.canonicalUrl, options) {
         UrlParserAndCommandBuilder.buildKeyCutCliCommand(media.canonicalUrl, options)
     }
-    val canRunRoutedDownload = hasLocalProvider || serverHealth.state == ServerHealthState.CONNECTED
+    val supportsFreeDirect = media.linkType == LinkType.YOUTUBE_VIDEO || media.linkType == LinkType.YOUTUBE_SHORT
+    val canRunRoutedDownload = hasLocalProvider ||
+        serverHealth.state == ServerHealthState.CONNECTED ||
+        (freeDirectEnabled && supportsFreeDirect)
 
     Card(
         shape = RoundedCornerShape(22.dp),
@@ -1030,6 +1046,19 @@ private fun InspectedMediaCard(
                             },
                             modifier = Modifier.testTag("provider_chip_auto")
                         )
+                        if (supportsFreeDirect) {
+                            FilterChip(
+                                selected = options.selectedProvider == com.example.data.remote.FreeYouTubeExtractor.PROVIDER_NAME,
+                                onClick = {
+                                    onSelectedProviderChanged(com.example.data.remote.FreeYouTubeExtractor.PROVIDER_NAME)
+                                },
+                                label = { Text("Free Direct") },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                },
+                                modifier = Modifier.testTag("provider_chip_free_direct")
+                            )
+                        }
                         availableProviders.forEach { name ->
                             FilterChip(
                                 selected = options.selectedProvider == name,
@@ -1096,7 +1125,11 @@ private fun InspectedMediaCard(
             } else {
                 if (canRunRoutedDownload) {
                     val label = options.selectedProvider?.let { "Download via $it" }
-                        ?: if (serverHealth.state == ServerHealthState.CONNECTED) "Download via KeyCut" else "Download via Provider"
+                        ?: when {
+                            hasLocalProvider -> "Download via Provider"
+                            serverHealth.state == ServerHealthState.CONNECTED -> "Download via KeyCut"
+                            else -> "Download Free (No Key)"
+                        }
                     Button(
                         onClick = onStartKeyCutDownload,
                         enabled = !isSubmitting,
@@ -1106,49 +1139,68 @@ private fun InspectedMediaCard(
                             .height(52.dp)
                             .testTag("send_to_server_button")
                     ) {
-                        Icon(Icons.Rounded.CloudUpload, contentDescription = null)
+                        Icon(
+                            imageVector = if (hasLocalProvider || serverHealth.state == ServerHealthState.CONNECTED) {
+                                Icons.Rounded.CloudUpload
+                            } else {
+                                Icons.Rounded.Download
+                            },
+                            contentDescription = null
+                        )
                         Spacer(Modifier.width(8.dp))
                         Text(label)
+                    }
+                } else if (supportsFreeDirect) {
+                    Button(
+                        onClick = onStartFreeDirectDownload,
+                        enabled = !isSubmitting,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .testTag("download_free_direct_button")
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Download Free (No Key)")
                     }
                 }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (canRunRoutedDownload) {
-                        FilledTonalButton(
-                            onClick = onSaveAndCopyCommand,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("save_copy_cli_button")
-                        ) {
-                            Icon(Icons.Rounded.BookmarkAdd, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Queue CLI", maxLines = 1)
-                        }
-                    } else {
-                        Button(
-                            onClick = onSaveAndCopyCommand,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(50.dp)
-                                .testTag("save_copy_cli_button")
-                        ) {
-                            Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Save & Copy KeyCut Cmd", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
+                    FilledTonalButton(
+                        onClick = onOpenFreeWeb,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("open_free_web_button")
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Free Web", maxLines = 1)
+                    }
+
+                    FilledTonalButton(
+                        onClick = onSaveAndCopyCommand,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("save_copy_cli_button")
+                    ) {
+                        Icon(Icons.Rounded.BookmarkAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Queue CLI", maxLines = 1)
                     }
 
                     OutlinedButton(
                         onClick = onShareLink,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
-                            .height(50.dp)
+                            .height(48.dp)
                             .testTag("share_media_link_button")
                     ) {
                         Icon(Icons.Rounded.Share, contentDescription = stringResource(R.string.cd_share), modifier = Modifier.size(18.dp))
@@ -1506,19 +1558,19 @@ private fun QuickTipsCard(onOpenServerTab: () -> Unit) {
         ) {
             Text("KeyCut Routing Priority", style = MaterialTheme.typography.titleMedium)
             TipRow(
+                icon = Icons.Rounded.Download,
+                title = "1. Free Direct (No API Key)",
+                body = "Built-in on-device YouTube extractor works right away for single videos and Shorts with no API key required."
+            )
+            TipRow(
                 icon = Icons.Rounded.Api,
-                title = "1. Custom HTTP Providers",
-                body = "Add any API via JSON or form — matched by URL regex and tried in priority order directly on-device."
+                title = "2. Custom HTTP APIs (HD / Bulk)",
+                body = "Add free API keys in Server to try FastSaver, Apify, SaverAPI, and more in priority order before Free Direct."
             )
             TipRow(
                 icon = Icons.Rounded.CloudUpload,
-                title = "2. keycut.py API Fallback",
-                body = "If no local provider handles the link, KeyCut falls back to your server's providers and yt-dlp."
-            )
-            TipRow(
-                icon = Icons.Rounded.Download,
-                title = "3. Direct Media & CLI",
-                body = "Direct .mp4/.mp3 URLs stream right to Downloads/ClipFetch, and CLI commands are always ready to copy."
+                title = "3. keycut.py Fallback & Free Web",
+                body = "Connect a local yt-dlp server for full channels, or tap Free Web (cobalt.tools) any time as a backup."
             )
             TextButton(
                 onClick = onOpenServerTab,

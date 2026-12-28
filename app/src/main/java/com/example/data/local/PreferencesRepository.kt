@@ -44,6 +44,7 @@ class PreferencesRepository(private val context: Context) {
         val LOCAL_API_SERVER_ENABLED = booleanPreferencesKey("local_api_server_enabled")
         val LOCAL_API_SERVER_PORT = intPreferencesKey("local_api_server_port")
         val LOCAL_API_SERVER_ALLOW_LAN = booleanPreferencesKey("local_api_server_allow_lan")
+        val FREE_DIRECT_ENABLED = booleanPreferencesKey("free_direct_enabled")
         val THEME_MODE = stringPreferencesKey("theme_mode")
     }
 
@@ -75,6 +76,7 @@ class PreferencesRepository(private val context: Context) {
             localApiServerPort = (prefs[Keys.LOCAL_API_SERVER_PORT] ?: AppPreferences.DEFAULT_LOCAL_API_PORT)
                 .coerceIn(1024, 65535),
             localApiServerAllowLan = prefs[Keys.LOCAL_API_SERVER_ALLOW_LAN] ?: false,
+            freeDirectEnabled = prefs[Keys.FREE_DIRECT_ENABLED] ?: true,
             themeMode = prefs[Keys.THEME_MODE]
                 ?.let { name -> ThemeMode.entries.firstOrNull { it.name == name } }
                 ?: ThemeMode.SYSTEM
@@ -146,6 +148,10 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun saveLocalApiServerAllowLan(allowLan: Boolean) {
         context.clipFetchDataStore.edit { it[Keys.LOCAL_API_SERVER_ALLOW_LAN] = allowLan }
+    }
+
+    suspend fun saveFreeDirectEnabled(enabled: Boolean) {
+        context.clipFetchDataStore.edit { it[Keys.FREE_DIRECT_ENABLED] = enabled }
     }
 
     suspend fun saveThemeMode(mode: ThemeMode) {

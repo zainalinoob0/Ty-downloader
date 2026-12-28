@@ -26,19 +26,19 @@ object DefaultProvidersCatalog {
             authType = "header",
             authName = "x-api-key",
             method = "GET",
-            requestUrl = "https://api.saverapi.com/v1/download",
+            requestUrl = "https://saverapi.net/api/v1/download",
             paramsJson = """{"url":"{url}"}""",
             headersJson = "{}",
             bodyJson = "{}",
-            extractFileUrl = "data.video_url",
-            extractAudioUrl = "data.audio_url",
-            extractTitle = "data.title",
-            extractThumbnail = "data.thumbnail",
-            extractExt = "data.ext",
+            extractFileUrl = "download_url",
+            extractAudioUrl = "audio_url",
+            extractTitle = "title",
+            extractThumbnail = "thumbnail",
+            extractExt = "ext",
             freeTierLabel = "Free key, no card",
             monthlyQuotaCredits = 0,
             healthCheckUrl = "",
-            docsUrl = "https://saverapi.com",
+            docsUrl = "https://saverapi.net",
             isBuiltInDefault = true
         ),
         CustomProviderEntity(
@@ -50,20 +50,20 @@ object DefaultProvidersCatalog {
             keyEnv = "FASTSAVER_API_KEY",
             authType = "header",
             authName = "X-Api-Key",
-            method = "GET",
-            requestUrl = "https://api.fastsaver.io/v1/fetch",
-            paramsJson = """{"url":"{url}"}""",
+            method = "POST",
+            requestUrl = "https://api.fastsaver.io/v1/youtube/download",
+            paramsJson = "{}",
             headersJson = "{}",
-            bodyJson = "{}",
+            bodyJson = """{"url":"{url}","format":"{fastsaver_format}"}""",
             extractFileUrl = "download_url",
             extractAudioUrl = "audio_url",
-            extractTitle = "title",
-            extractThumbnail = "thumbnail",
+            extractTitle = "filename",
+            extractThumbnail = "thumbnails.max",
             extractExt = "ext",
             freeTierLabel = "1,000 credits, no card; paid from $9/mo for 100k credits",
             monthlyQuotaCredits = 1000,
             healthCheckUrl = "https://api.fastsaver.io/v1/balance",
-            docsUrl = "https://fastsaver.io",
+            docsUrl = "https://fastsaverapi.com",
             isBuiltInDefault = true
         ),
         CustomProviderEntity(
@@ -127,7 +127,7 @@ object DefaultProvidersCatalog {
             authName = "x-api-key",
             method = "GET",
             requestUrl = "https://api.huntapi.com/v1/video/download",
-            paramsJson = """{"query":"{url}","video_quality":"best","download_type":"audio_video"}""",
+            paramsJson = """{"query":"{url}","video_quality":"{quality_label}","download_type":"audio_video"}""",
             headersJson = "{}",
             bodyJson = "{}",
             extractFileUrl = "data.download_url",
@@ -151,15 +151,15 @@ object DefaultProvidersCatalog {
             authType = "query",
             authName = "token",
             method = "POST",
-            requestUrl = "https://api.apify.com/v2/actors/streamers~youtube-video-downloader/runs",
+            requestUrl = "https://api.apify.com/v2/actors/streamers~youtube-video-downloader/run-sync-get-dataset-items",
             paramsJson = "{}",
             headersJson = "{}",
-            bodyJson = """{"startUrls":[{"url":"{url}"}]}""",
-            extractFileUrl = "data.downloadUrl",
-            extractAudioUrl = "data.audioUrl",
-            extractTitle = "data.title",
-            extractThumbnail = "data.thumbnailUrl",
-            extractExt = "data.ext",
+            bodyJson = """{"videos":[{"url":"{url}"}],"preferredQuality":"{quality_label}","preferredFormat":"{format}","storeInKVStore":true}""",
+            extractFileUrl = "0.downloadUrl",
+            extractAudioUrl = "0.audioUrl",
+            extractTitle = "0.title",
+            extractThumbnail = "0.thumbnailUrl",
+            extractExt = "0.ext",
             freeTierLabel = "Pay-per-event from $0.10/1,000 links",
             monthlyQuotaCredits = 0,
             healthCheckUrl = "https://api.apify.com/v2/users/me",
@@ -167,4 +167,40 @@ object DefaultProvidersCatalog {
             isBuiltInDefault = true
         )
     )
+
+    /**
+     * Non-destructively upgrades outdated built-in provider definitions in place
+     * while preserving the user's saved API key, enabled toggle, priority, and usage stats.
+     */
+    fun repairedDefinitionFor(existing: CustomProviderEntity): CustomProviderEntity? {
+        if (!existing.isBuiltInDefault) return null
+        val fresh = defaultProviders().firstOrNull { it.name == existing.name } ?: return null
+        val needsRepair = when (existing.name) {
+            "Apify" -> existing.requestUrl.endsWith("/runs") ||
+                existing.bodyJson.contains("\"startUrls\"")
+            "FastSaver" -> existing.requestUrl == "https://api.fastsaver.io/v1/fetch" &&
+                existing.method.equals("GET", ignoreCase = true)
+            "SaverAPI" -> existing.requestUrl.contains("saverapi.com")
+            "HuntAPI" -> existing.paramsJson.contains("\"video_quality\":\"best\"")
+            else -> false
+        }
+        if (!needsRepair) return null
+        return existing.copy(
+            method = fresh.method,
+            requestUrl = fresh.requestUrl,
+            paramsJson = fresh.paramsJson,
+            headersJson = fresh.headersJson,
+            bodyJson = fresh.bodyJson,
+            extractFileUrl = fresh.extractFileUrl,
+            extractAudioUrl = fresh.extractAudioUrl,
+            extractTitle = fresh.extractTitle,
+            extractThumbnail = fresh.extractThumbnail,
+            extractExt = fresh.extractExt,
+            healthCheckUrl = fresh.healthCheckUrl,
+            docsUrl = fresh.docsUrl,
+            consecutiveFailures = 0,
+            cooldownUntil = 0L,
+            lastError = null
+        )
+    }
 }

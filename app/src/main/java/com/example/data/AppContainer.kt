@@ -7,6 +7,7 @@ import com.example.data.local.DownloadedFolderScanner
 import com.example.data.local.PreferencesRepository
 import com.example.data.remote.CompanionServerClient
 import com.example.data.remote.CustomProviderEngine
+import com.example.data.remote.FreeYouTubeExtractor
 import com.example.data.remote.LocalApiServer
 import com.example.data.remote.MediaInspector
 import com.squareup.moshi.Moshi
@@ -34,6 +35,7 @@ class AppContainer(context: Context) {
     val mediaInspector: MediaInspector = MediaInspector(okHttpClient, moshi)
     val companionClient: CompanionServerClient = CompanionServerClient(okHttpClient, moshi)
     val customProviderEngine: CustomProviderEngine = CustomProviderEngine(okHttpClient)
+    val freeYouTubeExtractor: FreeYouTubeExtractor = FreeYouTubeExtractor(okHttpClient)
     val folderScanner: DownloadedFolderScanner = DownloadedFolderScanner(appContext)
     val downloadEngine: DownloadEngine = DownloadEngine(
         context = appContext,
@@ -48,6 +50,7 @@ class AppContainer(context: Context) {
         mediaInspector = mediaInspector,
         companionClient = companionClient,
         customProviderEngine = customProviderEngine,
+        freeYouTubeExtractor = freeYouTubeExtractor,
         downloadEngine = downloadEngine,
         folderScanner = folderScanner
     )

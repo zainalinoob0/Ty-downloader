@@ -380,6 +380,20 @@ object AndroidIntentHelpers {
         }
     }
 
+    fun openFreeWebDownloader(context: Context, mediaUrl: String) {
+        runCatching {
+            if (mediaUrl.isNotBlank()) {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                cm?.setPrimaryClip(android.content.ClipData.newPlainText("Media URL", mediaUrl))
+                Toast.makeText(context, "Link copied — paste it in cobalt.tools", Toast.LENGTH_LONG).show()
+            }
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(com.example.data.remote.FreeYouTubeExtractor.FREE_WEB_DOWNLOADER_URL))
+            context.startActivity(intent)
+        }.onFailure {
+            Toast.makeText(context, "No browser available to open cobalt.tools", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     fun openLocalMedia(context: Context, uriString: String, mimeType: String?) {
         val uri = Uri.parse(uriString)
         val intent = Intent(Intent.ACTION_VIEW).apply {
