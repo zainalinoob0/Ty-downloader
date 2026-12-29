@@ -282,7 +282,7 @@ class ClipFetchViewModel(
                                     subtitle = "${f.extension} · ${UrlParserAndCommandBuilder.formatBytes(f.sizeBytes)}",
                                     uri = f.uri,
                                     mimeType = f.mimeType,
-                                    isShort = f.displayName.contains("short", ignoreCase = true),
+                                    isShort = false,
                                     isAudio = f.isAudio,
                                     sizeBytes = f.sizeBytes
                                 )
@@ -299,7 +299,7 @@ class ClipFetchViewModel(
                             subtitle = "${f.extension} · ${UrlParserAndCommandBuilder.formatBytes(f.sizeBytes)}",
                             uri = f.uri,
                             mimeType = f.mimeType,
-                            isShort = f.displayName.contains("short", ignoreCase = true),
+                            isShort = false,
                             isAudio = f.isAudio,
                             sizeBytes = f.sizeBytes
                         )

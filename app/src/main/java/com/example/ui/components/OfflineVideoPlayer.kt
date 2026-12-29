@@ -1,11 +1,18 @@
 package com.example.ui.components
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -31,8 +38,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Forward10
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -52,6 +62,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -69,6 +80,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -92,6 +104,31 @@ import kotlinx.coroutines.delay
 import java.util.Locale
 
 private val PlaybackSpeeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+internal const val MAX_SHORT_DURATION_MS = 180_000L
+
+internal fun isShortVideoPlayback(
+    declaredShort: Boolean,
+    isAudio: Boolean,
+    videoWidth: Int,
+    videoHeight: Int,
+    pixelWidthHeightRatio: Float,
+    durationMs: Long
+): Boolean {
+    if (isAudio) return false
+    if (durationMs > MAX_SHORT_DURATION_MS) return false
+    if (videoWidth > 0 && videoHeight > 0) {
+        val ratio = if (pixelWidthHeightRatio > 0f) pixelWidthHeightRatio else 1f
+        val effectiveWidth = videoWidth * ratio
+        return videoHeight > effectiveWidth
+    }
+    return declaredShort
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -109,6 +146,8 @@ fun OfflineVideoPlayerOverlay(
     }
 
     val context = LocalContext.current
+    val view = LocalView.current
+    val activity = remember(context) { context.findActivity() }
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var currentIndex by remember(playlist, initialIndex) {
@@ -120,16 +159,30 @@ fun OfflineVideoPlayerOverlay(
     var isPlaying by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(true) }
     var isMuted by remember { mutableStateOf(false) }
-    var isLooping by remember(currentItem.id) { mutableStateOf(currentItem.isShort) }
+    var loopManuallyToggled by remember(currentItem.id) { mutableStateOf(false) }
+    var isLooping by remember(currentItem.id) { mutableStateOf(false) }
     var speedIndex by remember { mutableIntStateOf(1) } // 1.0x
     var positionMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(0L) }
     var isDraggingSlider by remember { mutableStateOf(false) }
     var sliderDragMs by remember { mutableFloatStateOf(0f) }
     var playerError by remember { mutableStateOf<String?>(null) }
-    var isPortraitVideo by remember(currentItem.id) { mutableStateOf(currentItem.isShort) }
+    var videoWidth by remember(currentItem.id) { mutableIntStateOf(0) }
+    var videoHeight by remember(currentItem.id) { mutableIntStateOf(0) }
+    var pixelWidthHeightRatio by remember(currentItem.id) { mutableFloatStateOf(1f) }
+    var isLandscapeFullscreen by remember { mutableStateOf(false) }
+    var zoomToFill by remember { mutableStateOf(false) }
     var dragAccumulated by remember { mutableFloatStateOf(0f) }
     var reportedWatchedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    val isShortMode = isShortVideoPlayback(
+        declaredShort = currentItem.isShort,
+        isAudio = currentItem.isAudio,
+        videoWidth = videoWidth,
+        videoHeight = videoHeight,
+        pixelWidthHeightRatio = pixelWidthHeightRatio,
+        durationMs = durationMs
+    )
 
     val exoPlayer = remember(context) {
         ExoPlayer.Builder(context).build().apply {
@@ -162,7 +215,9 @@ fun OfflineVideoPlayerOverlay(
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (videoSize.width > 0 && videoSize.height > 0) {
-                    isPortraitVideo = videoSize.height > videoSize.width
+                    videoWidth = videoSize.width
+                    videoHeight = videoSize.height
+                    pixelWidthHeightRatio = videoSize.pixelWidthHeightRatio
                 }
             }
 
@@ -205,8 +260,33 @@ fun OfflineVideoPlayerOverlay(
         exoPlayer.play()
     }
 
+    LaunchedEffect(isShortMode, loopManuallyToggled) {
+        if (!loopManuallyToggled) {
+            isLooping = isShortMode
+        }
+    }
+
     LaunchedEffect(isLooping) {
         exoPlayer.repeatMode = if (isLooping) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+    }
+
+    // Apply/restore landscape fullscreen orientation and system bar visibility
+    DisposableEffect(activity, view, isLandscapeFullscreen) {
+        val window = activity?.window
+        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
+        if (isLandscapeFullscreen) {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            controller?.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller?.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            controller?.show(WindowInsetsCompat.Type.systemBars())
+        }
+        onDispose {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            controller?.show(WindowInsetsCompat.Type.systemBars())
+        }
     }
 
     LaunchedEffect(isMuted) {
@@ -251,14 +331,20 @@ fun OfflineVideoPlayerOverlay(
         }
     }
 
-    BackHandler { onClose() }
+    BackHandler {
+        if (isLandscapeFullscreen) {
+            isLandscapeFullscreen = false
+        } else {
+            onClose()
+        }
+    }
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
-            .pointerInput(playlist.size, currentIndex) {
-                if (playlist.size <= 1) return@pointerInput
+            .pointerInput(playlist.size, currentIndex, isShortMode) {
+                if (!isShortMode || playlist.size <= 1) return@pointerInput
                 detectVerticalDragGestures(
                     onDragStart = { dragAccumulated = 0f },
                     onVerticalDrag = { _, dragAmount -> dragAccumulated += dragAmount },
@@ -334,10 +420,10 @@ fun OfflineVideoPlayerOverlay(
                         player = exoPlayer
                     }
                 },
-                update = { view ->
-                    view.player = exoPlayer
-                    view.resizeMode = if (isPortraitVideo) {
-                        AspectRatioFrameLayout.RESIZE_MODE_FIT
+                update = { playerView ->
+                    playerView.player = exoPlayer
+                    playerView.resizeMode = if (zoomToFill) {
+                        AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                     } else {
                         AspectRatioFrameLayout.RESIZE_MODE_FIT
                     }
@@ -423,7 +509,7 @@ fun OfflineVideoPlayerOverlay(
                                 Text(
                                     text = when {
                                         currentItem.isAudio -> "Offline Audio"
-                                        isPortraitVideo -> "Short · Offline"
+                                        isShortMode -> "Short · Offline"
                                         else -> "Video · Offline"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
@@ -605,18 +691,26 @@ fun OfflineVideoPlayerOverlay(
                             color = Color.White,
                             fontWeight = FontWeight.Medium
                         )
+                        if (playlist.size > 1) {
+                            Text(
+                                text = "${currentIndex + 1} / ${playlist.size}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFFD0D7DE)
+                            )
+                        }
+                    }
 
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (playlist.size > 1) {
-                                Text(
-                                    text = "${currentIndex + 1}/${playlist.size}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color(0xFFD0D7DE),
-                                    modifier = Modifier.padding(end = 6.dp)
-                                )
-                            }
                             IconButton(
-                                onClick = { isLooping = !isLooping },
+                                onClick = {
+                                    loopManuallyToggled = true
+                                    isLooping = !isLooping
+                                },
                                 modifier = Modifier.testTag("player_loop_button")
                             ) {
                                 Icon(
@@ -640,6 +734,7 @@ fun OfflineVideoPlayerOverlay(
                                 color = Color(0x33FFFFFF),
                                 shape = RoundedCornerShape(999.dp),
                                 modifier = Modifier
+                                    .minimumInteractiveComponentSize()
                                     .clip(RoundedCornerShape(999.dp))
                                     .testTag("player_speed_button")
                             ) {
@@ -653,6 +748,31 @@ fun OfflineVideoPlayerOverlay(
                                         text = "${PlaybackSpeeds[speedIndex]}x",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = Color.White
+                                    )
+                                }
+                            }
+                        }
+
+                        if (!currentItem.isAudio) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = { zoomToFill = !zoomToFill },
+                                    modifier = Modifier.testTag("player_aspect_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AspectRatio,
+                                        contentDescription = if (zoomToFill) "Fit video" else "Zoom to fill",
+                                        tint = if (zoomToFill) Color(0xFF3CD8C8) else Color.White
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { isLandscapeFullscreen = !isLandscapeFullscreen },
+                                    modifier = Modifier.testTag("player_fullscreen_button")
+                                ) {
+                                    Icon(
+                                        imageVector = if (isLandscapeFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                                        contentDescription = if (isLandscapeFullscreen) "Exit fullscreen" else "Landscape fullscreen",
+                                        tint = if (isLandscapeFullscreen) Color(0xFF3CD8C8) else Color.White
                                     )
                                 }
                             }

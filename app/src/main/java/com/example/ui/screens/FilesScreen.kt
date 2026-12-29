@@ -136,7 +136,7 @@ fun FilesScreen(
                 subtitle = "${file.extension} · ${UrlParserAndCommandBuilder.formatBytes(file.sizeBytes)}",
                 uri = file.uri,
                 mimeType = file.mimeType,
-                isShort = file.displayName.contains("short", ignoreCase = true),
+                isShort = false,
                 isAudio = file.isAudio,
                 sizeBytes = file.sizeBytes
             )
